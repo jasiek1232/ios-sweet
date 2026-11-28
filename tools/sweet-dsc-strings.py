@@ -3,6 +3,10 @@
 index (`ipsw dyld disass --symbol ...` and its markup build that index first: tens of GB of RAM).
 
   tools/sweet-dsc-strings.py CACHE ADDR [--count N]
+  tools/sweet-dsc-strings.py CACHE --image libsystem_sandbox.dylib --match 'extension_(issue|consume|release)'
+
+With --image, the image's own symbols are listed once (`ipsw dyld symaddr --image`, cheap), every
+function whose name matches --match is disassembled whole, and call/branch targets are named.
 
 ADDR is an unslid shared-cache address (a crash report frame: image base - (sharedCache.base -
 0x180000000) + imageOffset; sweet-hang.py prints them). Runs `ipsw dyld disass CACHE --vaddr ADDR
@@ -63,13 +67,55 @@ def describe(cache, addr):
     return b[:16].hex()
 
 
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
+
+
+def image_symbols(cache, image):
+    """address -> name for one image (ipsw dyld symaddr --image prints its local and public symbols)"""
+    out = ANSI.sub('', ipsw('symaddr', cache, '--image', image))
+    syms = {}
+    for line in out.splitlines():
+        m = re.search(r'(0x[0-9a-fA-F]{9,})', line)
+        if not m:
+            continue
+        toks = [t for t in re.split(r'[\s:]+', line[m.end():]) if t and not t.startswith('(')]
+        cand = [t for t in toks if t.startswith('_')] or [t for t in toks if not t.startswith(('/', '['))]
+        if cand:
+            syms.setdefault(int(m.group(1), 16), cand[0])
+    return syms
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('cache')
-    ap.add_argument('addr', type=lambda x: int(x, 0))
-    ap.add_argument('--count', type=int, default=200)
+    ap.add_argument('addr', nargs='?', type=lambda x: int(x, 0))
+    ap.add_argument('--count', type=int, default=0, help='instructions (default: the whole function)')
+    ap.add_argument('--image', help='name targets from this image and, with --match, pick functions by name')
+    ap.add_argument('--match', help='regex of function names in --image to disassemble')
     a = ap.parse_args()
-    dis = ipsw('disass', a.cache, '--vaddr', hex(a.addr), '--count', str(a.count), '--quiet')
+    names = image_symbols(a.cache, a.image) if a.image else {}
+    if a.image:
+        print(f'# {len(names)} symbols in {a.image}', file=sys.stderr)
+    if a.match:
+        rx = re.compile(a.match)
+        todo = sorted((addr, n) for addr, n in names.items() if rx.search(n))
+        if not todo:
+            sys.exit(f'no symbol in {a.image} matches {a.match}')
+        for addr, n in todo:
+            print(f'\n######## {n} @ {hex(addr)}')
+            one(a.cache, addr, a.count, names)
+        return
+    if a.addr is None:
+        sys.exit('give ADDR or --image with --match')
+    one(a.cache, a.addr, a.count, names)
+
+
+def one(cache, start, count, names):
+    args = ['disass', cache, '--vaddr', hex(start), '--quiet']
+    if count:
+        args += ['--count', str(count)]
+    dis = ipsw(*args)
+    a = argparse.Namespace(cache=cache, addr=start)
     pages = {}
     seen = {}
     for line in dis.splitlines():
@@ -93,9 +139,12 @@ def main():
             t = pages[mm.group(2)] + int(mm.group(3), 0)
             seen.setdefault(t, describe(a.cache, t))
             note = f'    ; [{hex(t)}] {seen[t]}'
+        mm = re.search(r'\b(bl|b|cbz|cbnz|b\.\w+)\s+.*?(0x[0-9a-fA-F]{9,})\s*$', text)
+        if mm and not note:
+            t = int(mm.group(2), 16)
+            if t in names:
+                note = f'    ; {names[t]}'
         print(f'{hex(pc)} (+{pc - a.addr:4d})  {text}{note}')
-    if not seen:
-        print('(no adrp-based references parsed; raw ipsw output above)', file=sys.stderr)
 
 
 if __name__ == '__main__':
