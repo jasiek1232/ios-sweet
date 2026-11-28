@@ -1,0 +1,196 @@
+--- a/bsd/dev/sweet_spmi.h
++++ b/bsd/dev/sweet_spmi.h
+@@ -8,6 +8,8 @@
+ int sweet_spmi_init(void);
+ /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
+ int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* 0127: log the SPMI peripherals, return the slave with the QG fuel gauge (or -1) and allow battery reads there */
++int sweet_spmi_find_battery(void);
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -9,6 +9,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
+ #include <IOKit/IOLocks.h>
+ #include "sweet_spmi.h"
+ 
+@@ -88,17 +89,87 @@
+ 	return 0;
+ }
+ 
++/* 0127: slave that carries the charger (0x10-0x13xx) and the QG fuel gauge (0x48xx); found by
++ * sweet_spmi_find_battery(), sweetbatsid=N overrides. Slave 0 (PM6150 on sweet) until then. */
++static unsigned sp_battery_sid = 0;
++
++static int sp_read_raw(unsigned sid, unsigned addr, uint8_t *out);
++
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+ 	/* Restrict access to the battery blocks and the RTC; keys retain their own lanes. */
+ 	unsigned peripheral = addr >> 8;
+-	bool battery = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
+-	    peripheral == 0x13 || peripheral == 0x48);
++	bool battery = sid == sp_battery_sid && (peripheral == 0x10 || peripheral == 0x11 ||
++	    peripheral == 0x12 || peripheral == 0x13 || peripheral == 0x48);
+ 	bool rtc = sid == 6 && peripheral == 0x61;	/* 0125: PMK8350 (slave 6) RTC */
+ 	if (!sp_ready || !out || addr > 0xffffu || (!battery && !rtc)) {
+ 		return -1;
+ 	}
++	return sp_read_raw(sid, addr, out);
++}
++
++/*
++ * List every peripheral the arbiter maps (its PPID table) with its TYPE / SUBTYPE identification
++ * registers (+0x04 / +0x05: read-only, the same bytes Linux's spmi-pmic drivers probe), and pick
++ * the battery slave: the one whose peripheral 0x48 is a QG fuel gauge (type 0x0d). Returns it, or
++ * -1 when there is none (then the battery stays the static fallback).
++ */
++int
++sweet_spmi_find_battery(void)
++{
++	if (!sp_ready) {
++		return -1;
++	}
++	int found = -1;
++	char line[160];
++	unsigned used = 0, shown = 0;
++	line[0] = 0;
++	for (unsigned i = 0; i < sp_count; ++i) {
++		uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
++		if (!map) {
++			continue;
++		}
++		unsigned ppid = (map >> 8) & 0xfffu;
++		unsigned sid = ppid >> 8, per = ppid & 0xffu;
++		uint8_t type = 0xff, sub = 0xff;
++		/* PON (0x08) and GPIOs (0xc0+) are read by sweet_keys without this lock: list them unread */
++		bool skip = per == 0x08 || per >= 0xc0;
++		if (skip || sp_read_raw(sid, (per << 8) | 0x04u, &type) || sp_read_raw(sid, (per << 8) | 0x05u, &sub)) {
++			type = sub = skip ? 0xee : 0xff;
++		}
++		if (per == 0x48 && type == 0x0d && found < 0) {
++			found = (int)sid;
++		}
++		used += (unsigned)snprintf(line + used, sizeof(line) - used, " %x:%02x=%02x/%02x", sid, per, type, sub);
++		if (++shown % 10 == 0 || used > sizeof(line) - 20) {
++			printf("SWEET SPMI:%s\n", line);
++			used = 0;
++			line[0] = 0;
++		}
++	}
++	if (used) {
++		printf("SWEET SPMI:%s\n", line);
++	}
++	int forced = -1;
++	if (PE_parse_boot_argn("sweetbatsid", &forced, sizeof(forced)) && forced >= 0 && forced < 16) {
++		found = forced;
++	}
++	printf("SWEET SPMI: %u peripherals (sid:periph=type/subtype); battery slave %d%s\n",
++	    shown, found, forced >= 0 ? " (sweetbatsid)" : found >= 0 ? " (QG at 0x4800)" : " (no QG found)");
++	if (found >= 0) {
++		sp_battery_sid = (unsigned)found;
++	}
++	return found;
++}
++
++static int
++sp_read_raw(unsigned sid, unsigned addr, uint8_t *out)
++{
++	if (!sp_ready || !out || sid > 15 || addr > 0xffffu) {
++		return -1;
++	}
++	unsigned peripheral = addr >> 8;
+ 	IOLockLock(sp_lock);
+ 	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
+ 	if (apid == SP_NO_APID || sp_poisoned[apid]) {
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -15,6 +15,10 @@
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++extern "C" int sweet_spmi_find_battery(void);
++
++/* 0127: the PMIC slave with the charger + QG (PM6150 = 0 on sweet, PM7250B on miami); set in start() */
++static unsigned sBatSid;
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -154,7 +158,7 @@
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PM6150 / estimated SOC" : "static fallback",
++		    measured ? "PMIC QG / estimated SOC" : "static fallback",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -169,8 +173,8 @@
+ 	uint16_t previous = 0;
+ 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
+ 		uint8_t lo, hi;
+-		if (sweet_spmi_read(0, address, &lo) ||
+-		    sweet_spmi_read(0, address + 1, &hi)) {
++		if (sweet_spmi_read(sBatSid, address, &lo) ||
++		    sweet_spmi_read(sBatSid, address + 1, &hi)) {
+ 			return false;
+ 		}
+ 		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
+@@ -209,14 +213,14 @@
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+ 	uint16_t rawVoltage;
+ 	bool valid = fReal &&
+-	    !sweet_spmi_read(0, 0x4804, &type) && type == 0x0d &&
+-	    !sweet_spmi_read(0, 0x4808, &present) && (present & 1u) &&
++	    !sweet_spmi_read(sBatSid, 0x4804, &type) && type == 0x0d &&
++	    !sweet_spmi_read(sBatSid, 0x4808, &present) && (present & 1u) &&
+ 	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
+-	    !sweet_spmi_read(0, 0x1310, &usb) &&
+-	    !sweet_spmi_read(0, 0x110b, &path) &&
+-	    !sweet_spmi_read(0, 0x1006, &charger) &&
+-	    !sweet_spmi_read(0, 0x1007, &error) &&
+-	    !sweet_spmi_read(0, 0x100d, &temperature);
++	    !sweet_spmi_read(sBatSid, 0x1310, &usb) &&
++	    !sweet_spmi_read(sBatSid, 0x110b, &path) &&
++	    !sweet_spmi_read(sBatSid, 0x1006, &charger) &&
++	    !sweet_spmi_read(sBatSid, 0x1007, &error) &&
++	    !sweet_spmi_read(sBatSid, 0x100d, &temperature);
+ 	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
+ 	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
+ 	valid = valid && mv >= 2800 && mv <= 4600;
+@@ -234,7 +238,7 @@
+ 	int ma = 0;
+ 	uint8_t subtype;
+ 	uint16_t rawCurrent;
+-	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
++	bool currentValid = !sweet_spmi_read(sBatSid, 0x4805, &subtype) &&
+ 	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
+ 	    rawCurrent != 0x8000;
+ 	if (currentValid) {
+@@ -262,9 +266,18 @@
+ 	if (!IOPMPowerSource::start(provider)) {
+ 		return false;
+ 	}
+-	int real = 0;
++	/* 0127: read the real battery whenever a QG fuel gauge is found (sweetbattery=0: static 100%) */
++	int real = 1;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+-	fReal = real == 1 && sweet_spmi_init() == 0;
++	int sid = -1;
++	if (real && sweet_spmi_init() == 0) {
++		sid = sweet_spmi_find_battery();
++	}
++	fReal = real && sid >= 0;
++	if (fReal) {
++		sBatSid = (unsigned)sid;
++	}
++	IOLog("SWEET BATTERY: %s (slave %d)\n", fReal ? "reading the PMIC every 30 s" : "static 100%", sid);
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {
