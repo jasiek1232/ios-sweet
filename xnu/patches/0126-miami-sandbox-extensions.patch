@@ -1,0 +1,130 @@
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -24,11 +24,13 @@
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <kern/debug.h>
++#include <kern/kalloc.h>
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
+ #include <sys/codesign.h>
+ #include <sys/mount.h>
++#include <sys/param.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
+ #include <sys/systm.h>
+@@ -285,8 +287,99 @@
+  */
+ static uint64_t sweet_sandbox_seen;
+ 
++/*
++ * Sandbox extensions (ops 5-7). tccd issues one with every TCC grant (Photos, Contacts, ...) and the
++ * client consumes it; with an error the client treats a granted service as denied ("This application
++ * is not allowed to access Photo data"). Nothing is enforced here, so a token only has to look like
++ * Apple's and be accepted back. Argument layouts from libsystem_sandbox (iOS 16.7):
++ *   op 5 (__sandbox_extension_issue): class, type (0 file, 1 mach, 2 iokit, 3 generic, 4 posix ipc),
++ *        data (path / name, NULL for generic), flags, token buffer (0x800 bytes, NUL-terminated
++ *        string written by us), pid, pid version
++ *   op 6 (sandbox_extension_consume): token, strlen + 1, &handle (int64; -1 means failure)
++ *   op 7 (sandbox_extension_release[_file]): handle, 0, path - nothing to do
++ */
++struct sweet_sb_issue {
++	user_addr_t ext_class;
++	uint64_t    type;
++	user_addr_t data;
++	uint64_t    flags;
++	user_addr_t token;
++	int64_t     pid;
++	uint64_t    pidversion;
++};
++
++struct sweet_sb_consume {
++	user_addr_t token;
++	uint64_t    len;
++	user_addr_t handle;
++};
++
++#define SWEET_SB_TOKEN_MAX 0x800
++static uint64_t sweet_sb_ext_issued;
++static uint64_t sweet_sb_ext_consumed;
++
++static int
++sweet_sandbox_issue(struct proc *p, user_addr_t arg)
++{
++	struct sweet_sb_issue a;
++	char cls[128] = "";
++	size_t done;
++	int error = copyin(arg, &a, sizeof(a));
++	if (error) {
++		return error;
++	}
++	if (!a.token) {
++		return EINVAL;
++	}
++	if (a.ext_class && copyinstr(a.ext_class, cls, sizeof(cls), &done)) {
++		return EINVAL;
++	}
++	char *data = kalloc_data(MAXPATHLEN + SWEET_SB_TOKEN_MAX, Z_WAITOK | Z_ZERO);
++	if (!data) {
++		return ENOMEM;
++	}
++	char *tok = data + MAXPATHLEN;
++	if (a.data && copyinstr(a.data, data, MAXPATHLEN, &done)) {
++		data[0] = 0;
++	}
++	uint64_t n = __sync_add_and_fetch(&sweet_sb_ext_issued, 1);
++	/* hash;flags;;;;class length;class;01;type;serial;data - the shape of a real token */
++	int len = snprintf(tok, SWEET_SB_TOKEN_MAX,
++	    "%016llx%016llx%08x;00;00000000;00000000;00000000;%016llx;%s;01;%08llx;%016llx;%s",
++	    n * 0x9e3779b97f4a7c15ULL, n ^ 0x5357454554534258ULL, (unsigned)n,
++	    (unsigned long long)strlen(cls), cls, (unsigned long long)a.type, n, data);
++	if (len < 0 || len >= SWEET_SB_TOKEN_MAX) {
++		len = SWEET_SB_TOKEN_MAX - 1;
++		tok[len] = 0;
++	}
++	error = copyout(tok, a.token, (size_t)len + 1);
++	if (n <= 32) {
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("SWEET Sandbox: %s issued extension #%llu %s type %llu for pid %lld: %s\n",
++		    name, n, cls, (unsigned long long)a.type, a.pid, data[0] ? data : "-");
++	}
++	kfree_data(data, MAXPATHLEN + SWEET_SB_TOKEN_MAX);
++	return error;
++}
++
++static int
++sweet_sandbox_consume(user_addr_t arg)
++{
++	struct sweet_sb_consume a;
++	int error = copyin(arg, &a, sizeof(a));
++	if (error) {
++		return error;
++	}
++	if (!a.handle) {
++		return EINVAL;
++	}
++	int64_t h = (int64_t)__sync_add_and_fetch(&sweet_sb_ext_consumed, 1);
++	return copyout(&h, a.handle, sizeof(h));
++}
++
+ static int
+-sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
+ 		sweet_sandbox_seen |= 1ULL << call;
+@@ -295,9 +388,11 @@
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
+-	case 4:         /* container path (audit token / pid) */
+ 	case 5:         /* extension issue */
++		return sweet_sandbox_issue(p, arg);
+ 	case 6:         /* extension consume */
++		return sweet_sandbox_consume(arg);
++	case 4:         /* container path (audit token / pid) */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
