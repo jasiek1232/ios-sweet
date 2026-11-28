@@ -34,6 +34,7 @@ ITER=$TOOLS/macos-UnifiedLogs/target/release/unifiedlog_iterator
 [[ -x $ITER ]] || ITER=$TOOLS/macos-UnifiedLogs/examples/target/release/unifiedlog_iterator
 if [[ ! -x $ITER ]]; then
 	echo "== building unifiedlog_iterator (once)"
+	command -v cargo >/dev/null || { [[ -f $HOME/.cargo/env ]] && . "$HOME/.cargo/env"; }
 	command -v cargo >/dev/null || { echo "need cargo: curl https://sh.rustup.rs -sSf | sh" >&2; exit 1; }
 	mkdir -p "$TOOLS"
 	[[ -d $TOOLS/macos-UnifiedLogs ]] || git clone -q --depth 1 https://github.com/mandiant/macos-UnifiedLogs "$TOOLS/macos-UnifiedLogs"
