@@ -38,7 +38,7 @@
 +#endif
 --- /dev/null
 +++ b/bsd/dev/sweet_gauge.c
-@@ -0,0 +1,450 @@
+@@ -0,0 +1,539 @@
 +/*
 + * miami (Motorola Edge 30 Neo) battery fuel gauge: Mitsumi MM8013C10 at I2C 0x55 on QUPv3 wrapper 1
 + * serial engine 2 (DT i2c@4c88000, "qcom,i2c-geni"; pins gpio19/gpio20 function qup12, pull-up).
@@ -338,6 +338,29 @@
 +	return 0;
 +}
 +
++/* write one byte to register reg of device addr (one transfer: reg, value, stop) */
++static int
++gg_write8(unsigned addr, uint8_t reg, uint8_t val)
++{
++	gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
++	gg_wr(gg_se, SE_I2C_TXLEN, 2);
++	gg_wr(gg_se, SE_M_CMD0, (I2C_WRITE << 27) | (addr << SLV_ADDR_SHFT));
++	gg_wr(gg_se, SE_TX_WM, 1);
++	uint32_t st = gg_wait(M_TX_WM);
++	if (!(st & M_TX_WM) || (st & M_ERRORS)) {
++		return gg_fail("write8", reg, st);
++	}
++	gg_wr(gg_se, SE_TX_FIFO, (uint32_t)reg | ((uint32_t)val << 8));
++	gg_wr(gg_se, SE_TX_WM, 0);
++	gg_wr(gg_se, SE_M_IRQ_CLEAR, M_TX_WM);
++	st = gg_wait(M_CMD_DONE);
++	if (!(st & M_CMD_DONE) || (st & M_ERRORS)) {
++		return gg_fail("write8", reg, st);
++	}
++	gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
++	return 0;
++}
++
 +/*
 + * The charger on the same bus tells whether USB power is there (the gauge's DSG flag does not: it read
 + * 0x1 while plugged in and charging at +299 mA). The DT lists two alternatives; whichever answers is the
@@ -369,6 +392,60 @@
 +		}
 +	}
 +	printf("SWEET GAUGE: no charger answered at 0x3b / 0x6a; plugged-in state from the current only\n");
++}
++
++/*
++ * BQ25890 diagnostics (0128): with no charger driver the chip keeps whatever state it was left in, and
++ * log103 showed power good but CHRG_STAT "not charging" at 93%. Dump REG00-REG14 (REG0C = faults) and the
++ * DT's bq2589x_en-gpio (TLMM gpio92) so the cause is visible: EN_HIZ (REG00 b7), CHG_CONFIG (REG03 b4),
++ * watchdog expiry (REG0C b7, REG07 [5:4]), NTC / charge faults, BATFET_DIS (REG09 b5), the enable pin.
++ */
++#define GG_GPIO_CHG_EN   92u
++static vm_offset_t gg_tlmm_en;
++static int gg_last_external = -1;
++
++static void
++gg_charger_dump(const char *why)
++{
++	if (gg_charger != 1) {          /* BQ25890 only */
++		return;
++	}
++	char line[160];
++	unsigned used = 0;
++	for (uint8_t r = 0; r <= 0x14; r++) {
++		uint8_t v;
++		if (gg_read(0x6a, r, &v, 1)) {
++			used += (unsigned)snprintf(line + used, sizeof(line) - used, " --");
++		} else {
++			used += (unsigned)snprintf(line + used, sizeof(line) - used, " %02x", v);
++		}
++	}
++	uint32_t cfg = gg_tlmm_en ? gg_rd(gg_tlmm_en, 0) : 0xffffffffu;
++	uint32_t io = gg_tlmm_en ? gg_rd(gg_tlmm_en, 4) : 0xffffffffu;
++	printf("SWEET CHARGER: %s: BQ25890 REG00-14:%s\n", why, line);
++	printf("SWEET CHARGER: %s: gpio%u (bq2589x_en) cfg %#x in %u out %u (func %u, %s)\n", why, GG_GPIO_CHG_EN,
++	    cfg, io & 1u, (io >> 1) & 1u, (cfg >> 2) & 0xfu, (cfg & (1u << 9)) ? "output" : "input");
++}
++
++/* sweetcharge=1: turn charging on without touching voltage / current limits (the chip's own defaults stay) */
++static void
++gg_charger_enable(void)
++{
++	uint8_t pn = 0xff;
++	if (gg_charger != 1 || gg_read(0x6a, 0x14, &pn, 1) || ((pn >> 3) & 7u) != 3u) {
++		printf("SWEET CHARGER: not a BQ25890 (REG14 %#x): not writing\n", pn);
++		return;
++	}
++	uint8_t r00, r03, r07;
++	if (gg_read(0x6a, 0x00, &r00, 1) || gg_read(0x6a, 0x03, &r03, 1) || gg_read(0x6a, 0x07, &r07, 1)) {
++		return;
++	}
++	int e = 0;
++	e |= gg_write8(0x6a, 0x00, (uint8_t)(r00 & ~0x80u));            /* EN_HIZ off */
++	e |= gg_write8(0x6a, 0x03, (uint8_t)(r03 | 0x40u | 0x10u));      /* WD_RST, CHG_CONFIG on */
++	e |= gg_write8(0x6a, 0x07, (uint8_t)(r07 & ~0x30u));            /* watchdog off: keep these settings */
++	printf("SWEET CHARGER: sweetcharge=1: HIZ off, charge enable on, watchdog off (%s)\n", e ? "write failed" : "ok");
++	gg_charger_dump("after enable");
 +}
 +
 +int
@@ -434,6 +511,12 @@
 +	struct sweet_gauge_sample s;
 +	gg_ready = true;
 +	gg_find_charger();
++	gg_tlmm_en = ml_io_map(GG_TLMM_PA + GG_GPIO_CHG_EN * 0x1000u, 0x1000);
++	gg_charger_dump("boot");
++	int charge = 0;
++	if (PE_parse_boot_argn("sweetcharge", &charge, sizeof(charge)) && charge == 1) {
++		gg_charger_enable();
++	}
 +	if (sweet_gauge_read(&s) != 0) {
 +		gg_ready = false;
 +		printf("SWEET GAUGE: no answer from MM8013 at 0x%02x\n", GG_ADDR);
@@ -486,6 +569,12 @@
 +		s->charging = s->ma > 20;
 +	}
 +	s->discharging = !s->external;
++	if (gg_last_external != (int)s->external) {
++		if (gg_last_external >= 0) {
++			gg_charger_dump(s->external ? "plugged in" : "unplugged");
++		}
++		gg_last_external = (int)s->external;
++	}
 +	return 0;
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
