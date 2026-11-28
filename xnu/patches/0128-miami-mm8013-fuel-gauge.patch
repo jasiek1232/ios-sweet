@@ -10,7 +10,7 @@
  bsd/dev/munge.c 			optional config_requires_u32_munging
 --- /dev/null
 +++ b/bsd/dev/sweet_gauge.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +/* miami MM8013C10 fuel gauge over GENI I2C (bsd/dev/sweet_gauge.c). Thread context only. */
 +#ifndef SWEET_GAUGE_H
 +#define SWEET_GAUGE_H
@@ -26,7 +26,9 @@
 +	int      temp_c10;      /* 0.1 C */
 +	unsigned flags;
 +	unsigned full_mah, design_mah, cycles;
++	bool     external;      /* USB / charger input power present (charger's PG_STAT) */
 +	bool     discharging, charging, full;
++	int      charger_status;        /* raw charger status byte, -1 if none */
 +};
 +int sweet_gauge_init(void);     /* 0 when the gauge answers; boot-arg sweetgauge=0 skips it */
 +int sweet_gauge_read(struct sweet_gauge_sample *s);
@@ -36,7 +38,7 @@
 +#endif
 --- /dev/null
 +++ b/bsd/dev/sweet_gauge.c
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,450 @@
 +/*
 + * miami (Motorola Edge 30 Neo) battery fuel gauge: Mitsumi MM8013C10 at I2C 0x55 on QUPv3 wrapper 1
 + * serial engine 2 (DT i2c@4c88000, "qcom,i2c-geni"; pins gpio19/gpio20 function qup12, pull-up).
@@ -262,13 +264,13 @@
 +	return -1;
 +}
 +
-+/* read one 16-bit little-endian register: write reg (no stop), repeated start, read 2 bytes, stop */
++/* read n (1..4) bytes from register reg of device addr: write reg (no stop), repeated start, read, stop */
 +static int
-+gg_read16(uint8_t reg, uint16_t *out)
++gg_read(unsigned addr, uint8_t reg, uint8_t *buf, unsigned n)
 +{
 +	gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
 +	gg_wr(gg_se, SE_I2C_TXLEN, 1);
-+	gg_wr(gg_se, SE_M_CMD0, (I2C_WRITE << 27) | (GG_ADDR << SLV_ADDR_SHFT) | STOP_STRETCH);
++	gg_wr(gg_se, SE_M_CMD0, (I2C_WRITE << 27) | (addr << SLV_ADDR_SHFT) | STOP_STRETCH);
 +	gg_wr(gg_se, SE_TX_WM, 1);
 +	uint32_t st = gg_wait(M_TX_WM);
 +	if (!(st & M_TX_WM) || (st & M_ERRORS)) {
@@ -283,9 +285,8 @@
 +	}
 +	gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
 +
-+	gg_wr(gg_se, SE_I2C_RXLEN, 2);
-+	gg_wr(gg_se, SE_M_CMD0, (I2C_READ << 27) | (GG_ADDR << SLV_ADDR_SHFT));
-+	uint8_t buf[2];
++	gg_wr(gg_se, SE_I2C_RXLEN, n);
++	gg_wr(gg_se, SE_M_CMD0, (I2C_READ << 27) | (addr << SLV_ADDR_SHFT));
 +	unsigned got = 0;
 +	for (unsigned round = 0; round < 8; round++) {
 +		st = gg_wait(M_RX_WM | M_RX_LAST | M_CMD_DONE);
@@ -296,35 +297,78 @@
 +			uint32_t words = gg_rd(gg_se, SE_RX_FIFO_ST) & 0x1ffffffu;
 +			for (uint32_t w = 0; w < words; w++) {
 +				uint32_t v = gg_rd(gg_se, SE_RX_FIFO);
-+				for (unsigned b = 0; b < 4 && got < 2; b++) {
++				for (unsigned b = 0; b < 4 && got < n; b++) {
 +					buf[got++] = (uint8_t)(v >> (8 * b));
 +				}
 +			}
 +			gg_wr(gg_se, SE_M_IRQ_CLEAR, st & (M_RX_WM | M_RX_LAST));
 +		}
-+		if ((st & M_CMD_DONE) && got == 2) {
++		if ((st & M_CMD_DONE) && got == n) {
 +			gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
-+			*out = (uint16_t)(buf[0] | ((uint16_t)buf[1] << 8));
 +			return 0;
 +		}
 +		if (st & M_CMD_DONE) {
 +			/* done before the data was drained: one more FIFO look */
 +			gg_wr(gg_se, SE_M_IRQ_CLEAR, M_CMD_DONE);
 +			uint32_t words = gg_rd(gg_se, SE_RX_FIFO_ST) & 0x1ffffffu;
-+			for (uint32_t w = 0; w < words && got < 2; w++) {
++			for (uint32_t w = 0; w < words && got < n; w++) {
 +				uint32_t v = gg_rd(gg_se, SE_RX_FIFO);
-+				for (unsigned b = 0; b < 4 && got < 2; b++) {
++				for (unsigned b = 0; b < 4 && got < n; b++) {
 +					buf[got++] = (uint8_t)(v >> (8 * b));
 +				}
 +			}
-+			if (got == 2) {
-+				*out = (uint16_t)(buf[0] | ((uint16_t)buf[1] << 8));
++			if (got == n) {
 +				return 0;
 +			}
 +			return gg_fail("short read", reg, st);
 +		}
 +	}
 +	return gg_fail("read", reg, st);
++}
++
++/* MM8013: 16-bit little-endian registers */
++static int
++gg_read16(uint8_t reg, uint16_t *out)
++{
++	uint8_t b[2];
++	if (gg_read(GG_ADDR, reg, b, 2)) {
++		return -1;
++	}
++	*out = (uint16_t)(b[0] | ((uint16_t)b[1] << 8));
++	return 0;
++}
++
++/*
++ * The charger on the same bus tells whether USB power is there (the gauge's DSG flag does not: it read
++ * 0x1 while plugged in and charging at +299 mA). The DT lists two alternatives; whichever answers is the
++ * one fitted. Both have the same status byte: VBUS_STAT [7:5], CHRG_STAT [4:3] (0 none, 1 pre-charge,
++ * 2 fast charge, 3 done), PG_STAT bit 2 (input power good). Read only; charging stays as the charger
++ * chip's own defaults / bootloader setup.
++ */
++static const struct { unsigned addr; uint8_t status_reg; const char *name; } gg_chargers[] = {
++	{ 0x3b, 0x08, "SGM41542" },
++	{ 0x6a, 0x0b, "BQ25890" },
++};
++static int gg_charger = -1;
++
++static void
++gg_find_charger(void)
++{
++	unsigned saved = gg_errors_logged;
++	for (unsigned i = 0; i < sizeof(gg_chargers) / sizeof(gg_chargers[0]); i++) {
++		uint8_t st;
++		gg_errors_logged = 8;                   /* a NACK from the absent one is expected: stay quiet */
++		int r = gg_read(gg_chargers[i].addr, gg_chargers[i].status_reg, &st, 1);
++		gg_errors_logged = saved;
++		if (r == 0) {
++			gg_charger = (int)i;
++			printf("SWEET GAUGE: charger %s at 0x%02x, status %#x (power %s, %s)\n", gg_chargers[i].name,
++			    gg_chargers[i].addr, st, (st & 4u) ? "good" : "absent",
++			    (const char *[]){"not charging", "pre-charge", "fast charge", "charge done"}[(st >> 3) & 3u]);
++			return;
++		}
++	}
++	printf("SWEET GAUGE: no charger answered at 0x3b / 0x6a; plugged-in state from the current only\n");
 +}
 +
 +int
@@ -389,14 +433,15 @@
 +
 +	struct sweet_gauge_sample s;
 +	gg_ready = true;
++	gg_find_charger();
 +	if (sweet_gauge_read(&s) != 0) {
 +		gg_ready = false;
 +		printf("SWEET GAUGE: no answer from MM8013 at 0x%02x\n", GG_ADDR);
 +		return -1;
 +	}
-+	printf("SWEET GAUGE: MM8013 %u%% %u mV %d mA %d.%d C flags %#x full %u/%u mAh cycles %u\n",
++	printf("SWEET GAUGE: MM8013 %u%% %u mV %d mA %d.%d C flags %#x full %u/%u mAh cycles %u; external %d charging %d\n",
 +	    s.percent, s.mv, s.ma, s.temp_c10 / 10, (s.temp_c10 < 0 ? -s.temp_c10 : s.temp_c10) % 10,
-+	    s.flags, s.full_mah, s.design_mah, s.cycles);
++	    s.flags, s.full_mah, s.design_mah, s.cycles, s.external, s.charging);
 +	return 0;
 +}
 +
@@ -426,15 +471,27 @@
 +	s->full_mah = full;
 +	s->design_mah = design;
 +	s->cycles = cycles;
-+	s->discharging = (flags & 1u) != 0;
-+	s->charging = (flags & (1u << 8)) != 0;
 +	s->full = (flags & (1u << 9)) != 0;
++	s->charger_status = -1;
++	uint8_t cst;
++	if (gg_charger >= 0 && gg_read(gg_chargers[gg_charger].addr, gg_chargers[gg_charger].status_reg, &cst, 1) == 0) {
++		s->charger_status = cst;
++		s->external = (cst & 4u) != 0;
++		unsigned chrg = (cst >> 3) & 3u;
++		s->charging = s->external && (chrg == 1u || chrg == 2u);
++		s->full = s->full || (s->external && chrg == 3u);
++	} else {
++		/* no charger answer: current into the battery means power is there */
++		s->external = s->ma > 20;
++		s->charging = s->ma > 20;
++	}
++	s->discharging = !s->external;
 +	return 0;
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 --- a/iokit/Kernel/arm/SweetBattery.cpp
 +++ b/iokit/Kernel/arm/SweetBattery.cpp
-@@ -16,6 +16,8 @@
+@@ -16,9 +16,12 @@
  extern "C" int sweet_spmi_init(void);
  extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
  extern "C" int sweet_spmi_find_battery(void);
@@ -443,7 +500,11 @@
  
  /* 0127: the PMIC slave with the charger + QG (PM6150 = 0 on sweet, PM7250B on miami); set in start() */
  static unsigned sBatSid;
-@@ -30,7 +32,9 @@
++static bool sGaugePoll;         /* 0128: the gauge is cheap to read, so poll every 10 s */
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -30,7 +33,9 @@
  private:
  	IOWorkLoop *fLoop;
  	IOTimerEventSource *fTimer;
@@ -454,7 +515,7 @@
  	int fLastMode;
  	void putNumber(const char *key, UInt32 value);
  	void putBool(const char *key, bool value);
-@@ -55,7 +59,10 @@
+@@ -55,7 +60,10 @@
  	}
  	fLoop = NULL;
  	fTimer = NULL;
@@ -466,7 +527,7 @@
  	if (dictionary) {
  		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
  		if (!it) {
-@@ -105,11 +112,11 @@
+@@ -105,11 +113,11 @@
  SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
      bool capable, bool charging, bool full, bool measured, bool currentValid)
  {
@@ -481,7 +542,7 @@
  	setExternalConnected(external);
  	setExternalChargeCapable(capable);
  	setIsCharging(charging);
-@@ -119,19 +126,19 @@
+@@ -119,19 +127,19 @@
  	setVoltage(mv);
  	setAmperage(ma);
  	setTimeRemaining(-1); /* Unknown; never publish zero minutes on error. */
@@ -508,7 +569,7 @@
  	putBool("SweetBatteryFallback", !measured);
  	putNumber("SweetBatteryPercent", percent);
  
-@@ -141,7 +148,7 @@
+@@ -141,7 +149,7 @@
  		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
  		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
  		    kIOBatteryFlagsKey};
@@ -517,8 +578,13 @@
  		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
  		    (charging ? kIOBatteryCharge : 0))};
  		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
-@@ -158,7 +165,7 @@
- 	int mode = measured ? 1 : 0;
+@@ -155,10 +163,11 @@
+ 		legacy->release();
+ 	}
+ 	updateStatus(); /* Flush PS properties and send 0xe0024100 on change. */
+-	int mode = measured ? 1 : 0;
++	/* 0128: log every change of source, plug state, charging or percent */
++	int mode = (measured ? 1 : 0) | (external ? 2 : 0) | (charging ? 4 : 0) | ((int)percent << 8);
  	if (mode != fLastMode) {
  		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
 -		    measured ? "PMIC QG / estimated SOC" : "static fallback",
@@ -526,7 +592,7 @@
  		    percent, mv, external, charging);
  		fLastMode = mode;
  	}
-@@ -210,6 +217,27 @@
+@@ -210,6 +219,27 @@
  void
  SweetBattery::poll(void)
  {
@@ -544,8 +610,8 @@
 +		}
 +		fCycles = g.cycles < 100000 ? g.cycles : 0;
 +		fTempC100 = g.temp_c10 * 10;
-+		/* no charger driver yet: power is "external" whenever the gauge does not see a discharge */
-+		bool external = !g.discharging;
++		/* plugged in / charging from the charger chip's status byte (sweet_gauge.c) */
++		bool external = g.external;
 +		bool full = external && g.full;
 +		bool charging = external && g.charging && !full;
 +		publish(g.percent, g.mv, g.ma, external, external, charging, full, true, true);
@@ -554,7 +620,16 @@
  	uint8_t type, present, usb, path, charger, error, temperature;
  	uint16_t rawVoltage;
  	bool valid = fReal &&
-@@ -270,14 +298,16 @@
+@@ -256,7 +286,7 @@
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
+-		sender->setTimeoutMS(30000);
++		sender->setTimeoutMS(sGaugePoll ? 10000 : 30000);
+ 	}
+ }
+ 
+@@ -270,14 +300,17 @@
  	int real = 1;
  	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
  	int sid = -1;
@@ -566,12 +641,22 @@
 -	fReal = real && sid >= 0;
 -	if (fReal) {
 +	fReal = fGauge || (real && sid >= 0);
++	sGaugePoll = fGauge;
 +	if (fReal && !fGauge) {
  		sBatSid = (unsigned)sid;
  	}
 -	IOLog("SWEET BATTERY: %s (slave %d)\n", fReal ? "reading the PMIC every 30 s" : "static 100%", sid);
-+	IOLog("SWEET BATTERY: %s\n", fGauge ? "reading the MM8013 fuel gauge every 30 s" :
++	IOLog("SWEET BATTERY: %s\n", fGauge ? "reading the MM8013 fuel gauge every 10 s" :
 +	    fReal ? "reading the PMIC every 30 s" : "static 100%");
  	/* Publish a complete source BEFORE registerService wakes powerd. */
  	poll();
  	if (fReal) {
+@@ -286,7 +319,7 @@
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(sGaugePoll ? 10000 : 30000);
+ 		} else {
+ 			fReal = false;
+ 			poll();
