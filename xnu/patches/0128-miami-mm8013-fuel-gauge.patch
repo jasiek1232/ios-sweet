@@ -1,0 +1,563 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_rpm.c			standard
+ bsd/dev/sweet_spmi.c			standard
++bsd/dev/sweet_gauge.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+--- /dev/null
++++ b/bsd/dev/sweet_gauge.h
+@@ -0,0 +1,23 @@
++/* miami MM8013C10 fuel gauge over GENI I2C (bsd/dev/sweet_gauge.c). Thread context only. */
++#ifndef SWEET_GAUGE_H
++#define SWEET_GAUGE_H
++#include <stdint.h>
++#include <stdbool.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct sweet_gauge_sample {
++	unsigned percent;       /* the gauge's own state of charge */
++	unsigned mv;
++	int      ma;            /* average current, negative = discharging */
++	int      temp_c10;      /* 0.1 C */
++	unsigned flags;
++	unsigned full_mah, design_mah, cycles;
++	bool     discharging, charging, full;
++};
++int sweet_gauge_init(void);     /* 0 when the gauge answers; boot-arg sweetgauge=0 skips it */
++int sweet_gauge_read(struct sweet_gauge_sample *s);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/sweet_gauge.c
+@@ -0,0 +1,381 @@
++/*
++ * miami (Motorola Edge 30 Neo) battery fuel gauge: Mitsumi MM8013C10 at I2C 0x55 on QUPv3 wrapper 1
++ * serial engine 2 (DT i2c@4c88000, "qcom,i2c-geni"; pins gpio19/gpio20 function qup12, pull-up).
++ * The board has no PMIC fuel gauge (the arbiter maps PM7250B's slots but nothing answers there).
++ *
++ * GENI I2C in FIFO mode, polled, 100 kHz, after Linux i2c-qcom-geni.c / geni-se.h. Clocks from Linux
++ * gcc-sm6375.c (GCC_QUPV3_WRAP1_S2_CLK = DT clock 0x84, WRAP_1 M/S AHB = 0x8e/0x8f). Registers after
++ * Linux drivers/power/supply/mm8013.c (8-bit register, 16-bit little-endian value).
++ * Only reads the gauge: each transfer writes one byte (the register number), then reads two.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include "sweet_gauge.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define GG_GCC_PA        0x01400000u
++#define GG_GCC_SIZE      0x001f0000u
++#define GG_TLMM_PA       0x00500000u    /* per-pin registers: 0x500000 + 0x1000 * gpio */
++#define GG_TLMM_SIZE     0x00090000u
++#define GG_SE_PA         0x04c88000u
++#define GG_SE_SIZE       0x00004000u
++
++/* GCC (Linux gcc-sm6375.c) */
++#define GG_VOTE          0x7900cu       /* bit17 WRAP_1 M_AHB, bit18 WRAP_1 S_AHB, bit23 WRAP1 S2 */
++#define GG_VOTE_BITS     ((1u << 17) | (1u << 18) | (1u << 23))
++#define GG_M_AHB_HALT    0x53004u
++#define GG_S_AHB_HALT    0x53008u
++#define GG_S2_HALT       0x53278u
++#define GG_S2_RCG        0x5327cu
++
++#define GG_GPIO_SDA      19u
++#define GG_GPIO_SCL      20u
++#define GG_FUNC_QUP12    1u
++
++/* GENI serial engine */
++#define SE_FORCE_DEFAULT 0x20u
++#define SE_OUTPUT_CTRL   0x24u
++#define SE_CGC_CTRL      0x28u
++#define SE_STATUS        0x40u
++#define SE_M_CLK_CFG     0x48u
++#define SE_IF_DISABLE    0x64u
++#define SE_FW_REV        0x68u
++#define SE_CLK_SEL       0x7cu
++#define SE_TX_PACK0      0x260u
++#define SE_TX_PACK1      0x264u
++#define SE_I2C_TXLEN     0x26cu
++#define SE_I2C_RXLEN     0x270u
++#define SE_I2C_SCL_CNT   0x278u
++#define SE_RX_PACK0      0x284u
++#define SE_RX_PACK1      0x288u
++#define SE_BYTE_GRAN     0x254u
++#define SE_DMA_MODE_EN   0x258u
++#define SE_M_CMD0        0x600u
++#define SE_M_CMD_CTRL    0x604u
++#define SE_M_IRQ_STATUS  0x610u
++#define SE_M_IRQ_EN      0x614u
++#define SE_M_IRQ_CLEAR   0x618u
++#define SE_TX_FIFO       0x700u
++#define SE_RX_FIFO       0x780u
++#define SE_RX_FIFO_ST    0x804u
++#define SE_TX_WM         0x80cu
++#define SE_RX_WM         0x810u
++#define SE_RX_RFR_WM     0x814u
++#define SE_GSI_EVENT_EN  0xe18u
++#define SE_IRQ_EN        0xe1cu
++#define SE_HW_PARAM_0    0xe24u
++#define SE_DMA_GENCFG    0xe30u
++
++#define M_CMD_DONE       (1u << 0)
++#define M_CMD_OVERRUN    (1u << 1)
++#define M_ILLEGAL_CMD    (1u << 2)
++#define M_CMD_FAILURE    (1u << 3)
++#define M_CMD_ABORT      (1u << 5)
++#define M_GP_IRQ_0       (1u << 9)
++#define M_GP_IRQ_1       (1u << 10)     /* NACK */
++#define M_GP_IRQ_3       (1u << 12)     /* bus protocol error */
++#define M_GP_IRQ_4       (1u << 13)     /* arbitration lost */
++#define M_RX_WM          (1u << 26)
++#define M_RX_LAST        (1u << 27)
++#define M_TX_WM          (1u << 30)
++#define M_ERRORS         (M_CMD_OVERRUN | M_ILLEGAL_CMD | M_CMD_FAILURE | M_CMD_ABORT | M_GP_IRQ_0 | \
++	                  M_GP_IRQ_1 | M_GP_IRQ_3 | M_GP_IRQ_4)
++
++#define I2C_WRITE        1u
++#define I2C_READ         2u
++#define STOP_STRETCH     (1u << 2)
++#define SLV_ADDR_SHFT    9
++
++#define GG_ADDR          0x55u
++
++/* MM8013 registers */
++#define MM_TEMPERATURE   0x06u          /* 0.1 K */
++#define MM_VOLTAGE       0x08u          /* mV */
++#define MM_FLAGS         0x0au
++#define MM_FULL_CAP      0x0eu          /* mAh */
++#define MM_AVG_CURRENT   0x14u          /* mA, signed, positive = discharging */
++#define MM_CYCLES        0x2au
++#define MM_SOC           0x2cu          /* % */
++#define MM_DESIGN_CAP    0x3cu          /* mAh */
++
++static vm_offset_t gg_gcc, gg_tlmm, gg_se;
++static bool gg_ready, gg_tried;
++static unsigned gg_errors_logged;
++
++static uint32_t
++gg_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++gg_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++gg_gpio_i2c(unsigned n)
++{
++	/* function qup12, pull-up (3), 2 mA; claim an eGPIO for the application processor (as sweet_touch) */
++	uint32_t cur = gg_rd(gg_tlmm, n * 0x1000u);
++	uint32_t v = 3u | (GG_FUNC_QUP12 << 2) | (0u << 6);
++	if (cur & (1u << 11)) {
++		v |= 1u << 12;
++	}
++	gg_wr(gg_tlmm, n * 0x1000u, v);
++}
++
++static bool
++gg_clocks_on(void)
++{
++	gg_wr(gg_gcc, GG_VOTE, gg_rd(gg_gcc, GG_VOTE) | GG_VOTE_BITS);
++	delay(2000);
++	uint32_t cfg = gg_rd(gg_gcc, GG_S2_RCG + 4u);
++	bool dfs = gg_rd(gg_gcc, GG_S2_RCG + 0x14u) & 1u;
++	if (!dfs) {
++		/* not in DFS mode: XO (19.2 MHz), divider 1, the source the 100 kHz timing below assumes */
++		gg_wr(gg_gcc, GG_S2_RCG + 4u, 1u);
++		gg_wr(gg_gcc, GG_S2_RCG, gg_rd(gg_gcc, GG_S2_RCG) | 1u);
++		for (unsigned i = 0; i < 1000 && (gg_rd(gg_gcc, GG_S2_RCG) & 1u); i++) {
++			delay(10);
++		}
++		gg_wr(gg_gcc, GG_S2_RCG, gg_rd(gg_gcc, GG_S2_RCG) | 2u);
++		delay(1000);
++	}
++	uint32_t m = gg_rd(gg_gcc, GG_M_AHB_HALT), s = gg_rd(gg_gcc, GG_S_AHB_HALT), c = gg_rd(gg_gcc, GG_S2_HALT);
++	printf("SWEET GAUGE: QUP1 clocks mahb=%#x sahb=%#x s2=%#x (rcg cfg %#x%s)\n", m, s, c, cfg,
++	    dfs ? ", DFS" : "");
++	return !((m | s | c) & (1u << 31));
++}
++
++static void
++gg_packing(void)
++{
++	/* geni_se_config_packing(8 bits per word, 4 words per FIFO entry): bytes in little-endian order */
++	uint32_t cfg[4];
++	for (int i = 0; i < 4; i++) {
++		cfg[i] = ((uint32_t)(i * 8 + 7) << 5) | (1u << 4) | (7u << 1);
++	}
++	cfg[3] |= 1u;
++	uint32_t c0 = cfg[0] | (cfg[1] << 10), c1 = cfg[2] | (cfg[3] << 10);
++	gg_wr(gg_se, SE_TX_PACK0, c0);
++	gg_wr(gg_se, SE_TX_PACK1, c1);
++	gg_wr(gg_se, SE_RX_PACK0, c0);
++	gg_wr(gg_se, SE_RX_PACK1, c1);
++	gg_wr(gg_se, SE_BYTE_GRAN, 0);
++}
++
++/* wait for any of `want` (or an error); returns the status bits seen, 0 on timeout */
++static uint32_t
++gg_wait(uint32_t want)
++{
++	for (unsigned i = 0; i < 5000; i++) {         /* ~50 ms: a 3-byte transfer at 100 kHz takes ~0.4 ms */
++		uint32_t st = gg_rd(gg_se, SE_M_IRQ_STATUS);
++		if (st & (want | M_ERRORS)) {
++			return st;
++		}
++		delay(10);
++	}
++	return 0;
++}
++
++static void
++gg_abort(void)
++{
++	gg_wr(gg_se, SE_TX_WM, 0);
++	gg_wr(gg_se, SE_M_CMD_CTRL, 1u << 1);         /* M_GENI_CMD_ABORT */
++	(void)gg_wait(M_CMD_ABORT);
++	gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
++}
++
++static int
++gg_fail(const char *what, uint8_t reg, uint32_t st)
++{
++	if (gg_errors_logged++ < 8) {
++		printf("SWEET GAUGE: %s of reg %#x failed: irq %#x%s status %#x\n", what, reg, st,
++		    st & M_GP_IRQ_1 ? " (NACK)" : !st ? " (timeout)" : "", gg_rd(gg_se, SE_STATUS));
++	}
++	gg_abort();
++	return -1;
++}
++
++/* read one 16-bit little-endian register: write reg (no stop), repeated start, read 2 bytes, stop */
++static int
++gg_read16(uint8_t reg, uint16_t *out)
++{
++	gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
++	gg_wr(gg_se, SE_I2C_TXLEN, 1);
++	gg_wr(gg_se, SE_M_CMD0, (I2C_WRITE << 27) | (GG_ADDR << SLV_ADDR_SHFT) | STOP_STRETCH);
++	gg_wr(gg_se, SE_TX_WM, 1);
++	uint32_t st = gg_wait(M_TX_WM);
++	if (!(st & M_TX_WM) || (st & M_ERRORS)) {
++		return gg_fail("write", reg, st);
++	}
++	gg_wr(gg_se, SE_TX_FIFO, reg);
++	gg_wr(gg_se, SE_TX_WM, 0);
++	gg_wr(gg_se, SE_M_IRQ_CLEAR, M_TX_WM);
++	st = gg_wait(M_CMD_DONE);
++	if (!(st & M_CMD_DONE) || (st & M_ERRORS)) {
++		return gg_fail("write", reg, st);
++	}
++	gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
++
++	gg_wr(gg_se, SE_I2C_RXLEN, 2);
++	gg_wr(gg_se, SE_M_CMD0, (I2C_READ << 27) | (GG_ADDR << SLV_ADDR_SHFT));
++	uint8_t buf[2];
++	unsigned got = 0;
++	for (unsigned round = 0; round < 8; round++) {
++		st = gg_wait(M_RX_WM | M_RX_LAST | M_CMD_DONE);
++		if (!st || (st & M_ERRORS)) {
++			return gg_fail("read", reg, st);
++		}
++		if (st & (M_RX_WM | M_RX_LAST)) {
++			uint32_t words = gg_rd(gg_se, SE_RX_FIFO_ST) & 0x1ffffffu;
++			for (uint32_t w = 0; w < words; w++) {
++				uint32_t v = gg_rd(gg_se, SE_RX_FIFO);
++				for (unsigned b = 0; b < 4 && got < 2; b++) {
++					buf[got++] = (uint8_t)(v >> (8 * b));
++				}
++			}
++			gg_wr(gg_se, SE_M_IRQ_CLEAR, st & (M_RX_WM | M_RX_LAST));
++		}
++		if ((st & M_CMD_DONE) && got == 2) {
++			gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
++			*out = (uint16_t)(buf[0] | ((uint16_t)buf[1] << 8));
++			return 0;
++		}
++		if (st & M_CMD_DONE) {
++			/* done before the data was drained: one more FIFO look */
++			gg_wr(gg_se, SE_M_IRQ_CLEAR, M_CMD_DONE);
++			uint32_t words = gg_rd(gg_se, SE_RX_FIFO_ST) & 0x1ffffffu;
++			for (uint32_t w = 0; w < words && got < 2; w++) {
++				uint32_t v = gg_rd(gg_se, SE_RX_FIFO);
++				for (unsigned b = 0; b < 4 && got < 2; b++) {
++					buf[got++] = (uint8_t)(v >> (8 * b));
++				}
++			}
++			if (got == 2) {
++				*out = (uint16_t)(buf[0] | ((uint16_t)buf[1] << 8));
++				return 0;
++			}
++			return gg_fail("short read", reg, st);
++		}
++	}
++	return gg_fail("read", reg, st);
++}
++
++int
++sweet_gauge_init(void)
++{
++	if (gg_tried) {
++		return gg_ready ? 0 : -1;
++	}
++	gg_tried = true;
++	int enabled = 1;
++	(void)PE_parse_boot_argn("sweetgauge", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("SWEET GAUGE: disabled (sweetgauge=0)\n");
++		return -1;
++	}
++	gg_gcc = ml_io_map(GG_GCC_PA, GG_GCC_SIZE);
++	gg_tlmm = ml_io_map(GG_TLMM_PA, GG_TLMM_SIZE);
++	gg_se = ml_io_map(GG_SE_PA, GG_SE_SIZE);
++	if (!gg_gcc || !gg_tlmm || !gg_se) {
++		printf("SWEET GAUGE: mapping failed\n");
++		return -1;
++	}
++	if (!gg_clocks_on()) {
++		printf("SWEET GAUGE: QUP1 SE2 clocks did not turn on\n");
++		return -1;
++	}
++	uint32_t fw = gg_rd(gg_se, SE_FW_REV), ifd = gg_rd(gg_se, SE_IF_DISABLE), hp0 = gg_rd(gg_se, SE_HW_PARAM_0);
++	printf("SWEET GAUGE: SE fw=%#x ifdis=%#x hw0=%#x status=%#x\n", fw, ifd, hp0, gg_rd(gg_se, SE_STATUS));
++	if (((fw >> 8) & 0xffu) != 3u) {                /* GENI_SE_I2C: firmware loaded at boot by XBL */
++		printf("SWEET GAUGE: serial engine protocol %u, not I2C\n", (fw >> 8) & 0xffu);
++		return -1;
++	}
++	if (ifd & 1u) {
++		printf("SWEET GAUGE: FIFO interface disabled\n");
++		return -1;
++	}
++	unsigned depth = (hp0 >> 16) & 0x3fu;
++	if (!depth) {
++		depth = 16;
++	}
++	gg_gpio_i2c(GG_GPIO_SDA);
++	gg_gpio_i2c(GG_GPIO_SCL);
++
++	/* geni_se_init + FIFO mode */
++	gg_wr(gg_se, SE_CGC_CTRL, gg_rd(gg_se, SE_CGC_CTRL) | 0x7fu);
++	gg_wr(gg_se, SE_DMA_GENCFG, gg_rd(gg_se, SE_DMA_GENCFG) | 0xfu);
++	gg_wr(gg_se, SE_OUTPUT_CTRL, 0x7fu);
++	gg_wr(gg_se, SE_FORCE_DEFAULT, 1u);
++	gg_wr(gg_se, SE_DMA_MODE_EN, gg_rd(gg_se, SE_DMA_MODE_EN) & ~1u);
++	gg_wr(gg_se, SE_GSI_EVENT_EN, 0);
++	gg_wr(gg_se, SE_RX_WM, 1);
++	gg_wr(gg_se, SE_RX_RFR_WM, depth - 2u);
++	gg_wr(gg_se, SE_TX_WM, 0);
++	gg_wr(gg_se, SE_M_IRQ_EN, M_CMD_DONE | M_ERRORS | (0x3fu << 9) | M_RX_WM | M_RX_LAST | M_TX_WM);
++	gg_wr(gg_se, SE_M_IRQ_CLEAR, 0xffffffffu);
++	gg_packing();
++	/* 100 kHz from 19.2 MHz (Linux geni_i2c_clk_map): clk_div 7, t_high 10, t_low 11, t_cycle 26 */
++	gg_wr(gg_se, SE_CLK_SEL, 0);
++	gg_wr(gg_se, SE_M_CLK_CFG, (7u << 4) | 1u);
++	gg_wr(gg_se, SE_I2C_SCL_CNT, (10u << 20) | (11u << 10) | 26u);
++
++	struct sweet_gauge_sample s;
++	gg_ready = true;
++	if (sweet_gauge_read(&s) != 0) {
++		gg_ready = false;
++		printf("SWEET GAUGE: no answer from MM8013 at 0x%02x\n", GG_ADDR);
++		return -1;
++	}
++	printf("SWEET GAUGE: MM8013 %u%% %u mV %d mA %d.%d C flags %#x full %u/%u mAh cycles %u\n",
++	    s.percent, s.mv, s.ma, s.temp_c10 / 10, (s.temp_c10 < 0 ? -s.temp_c10 : s.temp_c10) % 10,
++	    s.flags, s.full_mah, s.design_mah, s.cycles);
++	return 0;
++}
++
++int
++sweet_gauge_read(struct sweet_gauge_sample *s)
++{
++	if (!gg_ready || !s) {
++		return -1;
++	}
++	uint16_t soc, mv, flags, cur, temp, full, design, cycles;
++	if (gg_read16(MM_SOC, &soc) || gg_read16(MM_VOLTAGE, &mv) || gg_read16(MM_FLAGS, &flags) ||
++	    gg_read16(MM_AVG_CURRENT, &cur) || gg_read16(MM_TEMPERATURE, &temp) ||
++	    gg_read16(MM_FULL_CAP, &full) || gg_read16(MM_DESIGN_CAP, &design) || gg_read16(MM_CYCLES, &cycles)) {
++		return -1;
++	}
++	if (soc > 100 || mv < 2500 || mv > 4800) {
++		if (gg_errors_logged++ < 8) {
++			printf("SWEET GAUGE: implausible sample soc %u mv %u\n", soc, mv);
++		}
++		return -1;
++	}
++	s->percent = soc;
++	s->mv = mv;
++	s->ma = -(int)(int16_t)cur;                     /* IOPMPowerSource: negative = discharging */
++	s->temp_c10 = (int)temp - 2731;                 /* 0.1 K -> 0.1 C */
++	s->flags = flags;
++	s->full_mah = full;
++	s->design_mah = design;
++	s->cycles = cycles;
++	s->discharging = (flags & 1u) != 0;
++	s->charging = (flags & (1u << 8)) != 0;
++	s->full = (flags & (1u << 9)) != 0;
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -16,6 +16,8 @@
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ extern "C" int sweet_spmi_find_battery(void);
++/* bsd/dev/sweet_gauge.c (0128): miami's MM8013C10 fuel gauge on GENI I2C */
++#include "../../../bsd/dev/sweet_gauge.h"
+ 
+ /* 0127: the PMIC slave with the charger + QG (PM6150 = 0 on sweet, PM7250B on miami); set in start() */
+ static unsigned sBatSid;
+@@ -30,7 +32,9 @@
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+-	bool fTimerAdded, fRunning, fReal;
++	bool fTimerAdded, fRunning, fReal, fGauge;
++	unsigned fMaxMah, fDesignMah, fCycles;
++	int fTempC100;
+ 	int fLastMode;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -55,7 +59,10 @@
+ 	}
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+-	fTimerAdded = fRunning = fReal = false;
++	fTimerAdded = fRunning = fReal = fGauge = false;
++	fMaxMah = fDesignMah = 5020;
++	fCycles = 0;
++	fTempC100 = 2500;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -105,11 +112,11 @@
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (5020u * percent + 50u) / 100u;
++	/* Consistent mAh units; powerd computes C*100/M. 5020 (sweet's DT) unless the gauge reports its own. */
++	const unsigned capacity = (fMaxMah * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(fMaxMah);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -119,19 +126,19 @@
+ 	setVoltage(mv);
+ 	setAmperage(ma);
+ 	setTimeRemaining(-1); /* Unknown; never publish zero minutes on error. */
+-	setCycleCount(0);     /* Placeholder: cycle learning is not implemented. */
++	setCycleCount(fCycles);
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
+-	putNumber("DesignCapacity", 5020);
++	putNumber("AppleRawMaxCapacity", fMaxMah);
++	putNumber("DesignCapacity", fDesignMah);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+-	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	/* iOS battery convention: centidegrees C (measured by the gauge; fixed 25 C otherwise). */
++	putNumber("Temperature", (UInt32)fTempC100);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+-	putBool("SweetBatterySOCEstimated", measured);
+-	putBool("SweetBatteryTemperatureEstimated", true);
++	putBool("SweetBatterySOCEstimated", measured && !fGauge);
++	putBool("SweetBatteryTemperatureEstimated", !fGauge);
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -141,7 +148,7 @@
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, fMaxMah, mv, (UInt32)ma, fCycles,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -158,7 +165,7 @@
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PMIC QG / estimated SOC" : "static fallback",
++		    !measured ? "static fallback" : fGauge ? "MM8013 fuel gauge" : "PMIC QG / estimated SOC",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -210,6 +217,27 @@
+ void
+ SweetBattery::poll(void)
+ {
++	if (fReal && fGauge) {
++		struct sweet_gauge_sample g;
++		if (sweet_gauge_read(&g) != 0) {
++			publish(100, 4200, 0, true, true, false, true, false, false);
++			return;
++		}
++		if (g.full_mah >= 500 && g.full_mah <= 10000) {
++			fMaxMah = g.full_mah;
++		}
++		if (g.design_mah >= 500 && g.design_mah <= 10000) {
++			fDesignMah = g.design_mah;
++		}
++		fCycles = g.cycles < 100000 ? g.cycles : 0;
++		fTempC100 = g.temp_c10 * 10;
++		/* no charger driver yet: power is "external" whenever the gauge does not see a discharge */
++		bool external = !g.discharging;
++		bool full = external && g.full;
++		bool charging = external && g.charging && !full;
++		publish(g.percent, g.mv, g.ma, external, external, charging, full, true, true);
++		return;
++	}
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+ 	uint16_t rawVoltage;
+ 	bool valid = fReal &&
+@@ -270,14 +298,16 @@
+ 	int real = 1;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	int sid = -1;
+-	if (real && sweet_spmi_init() == 0) {
++	fGauge = real && sweet_gauge_init() == 0;
++	if (real && !fGauge && sweet_spmi_init() == 0) {
+ 		sid = sweet_spmi_find_battery();
+ 	}
+-	fReal = real && sid >= 0;
+-	if (fReal) {
++	fReal = fGauge || (real && sid >= 0);
++	if (fReal && !fGauge) {
+ 		sBatSid = (unsigned)sid;
+ 	}
+-	IOLog("SWEET BATTERY: %s (slave %d)\n", fReal ? "reading the PMIC every 30 s" : "static 100%", sid);
++	IOLog("SWEET BATTERY: %s\n", fGauge ? "reading the MM8013 fuel gauge every 30 s" :
++	    fReal ? "reading the PMIC every 30 s" : "static 100%");
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {
