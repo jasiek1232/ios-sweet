@@ -36,7 +36,7 @@
 +#endif
 --- /dev/null
 +++ b/bsd/dev/sweet_gauge.c
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,395 @@
 +/*
 + * miami (Motorola Edge 30 Neo) battery fuel gauge: Mitsumi MM8013C10 at I2C 0x55 on QUPv3 wrapper 1
 + * serial engine 2 (DT i2c@4c88000, "qcom,i2c-geni"; pins gpio19/gpio20 function qup12, pull-up).
@@ -201,7 +201,14 @@
 +	uint32_t m = gg_rd(gg_qup1, GG_M_AHB_HALT), s = gg_rd(gg_qup1, GG_S_AHB_HALT), c = gg_rd(gg_qup1, GG_S2_HALT);
 +	printf("SWEET GAUGE: QUP1 clocks mahb=%#x sahb=%#x s2=%#x (rcg cfg %#x%s)\n", m, s, c, cfg,
 +	    dfs ? ", DFS" : "");
-+	return !((m | s | c) & (1u << 31));
++	/*
++	 * Branch CBCR: bit31 CLK_OFF, bit1 HW_CTL. Under hardware clock gating the clock stops whenever the bus
++	 * is idle and reads "off" at rest (Linux clk_branch2 skips the halt check in that mode): the S_AHB
++	 * branch here reads 0x8000000a. Only an off clock without HW_CTL is really off.
++	 */
++#define GG_OFF(r) (((r) & (1u << 31)) && !((r) & (1u << 1)))
++	return !(GG_OFF(m) || GG_OFF(s) || GG_OFF(c));
++#undef GG_OFF
 +}
 +
 +static void
