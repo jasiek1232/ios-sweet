@@ -36,7 +36,7 @@
 +#endif
 --- /dev/null
 +++ b/bsd/dev/sweet_gauge.c
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,388 @@
 +/*
 + * miami (Motorola Edge 30 Neo) battery fuel gauge: Mitsumi MM8013C10 at I2C 0x55 on QUPv3 wrapper 1
 + * serial engine 2 (DT i2c@4c88000, "qcom,i2c-geni"; pins gpio19/gpio20 function qup12, pull-up).
@@ -58,23 +58,28 @@
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +
++/*
++ * ml_io_map() mappings are permanent and the I/O address space is small: mapping all of GCC (2 MB) and TLMM
++ * (576 KB) here left no room for the GPU driver's later 144 KB blit mapping (kmem_alloc ... failed with 3
++ * in io_map from g_blit_test). So only the pages used are mapped.
++ */
 +#define GG_GCC_PA        0x01400000u
-+#define GG_GCC_SIZE      0x001f0000u
++#define GG_GCC_VOTE_PAGE 0x79000u       /* GCC + 0x79000: the shared clock vote register */
++#define GG_GCC_QUP1_PAGE 0x53000u       /* GCC + 0x53000: QUP wrapper 1 clocks */
 +#define GG_TLMM_PA       0x00500000u    /* per-pin registers: 0x500000 + 0x1000 * gpio */
-+#define GG_TLMM_SIZE     0x00090000u
 +#define GG_SE_PA         0x04c88000u
 +#define GG_SE_SIZE       0x00004000u
 +
-+/* GCC (Linux gcc-sm6375.c) */
-+#define GG_VOTE          0x7900cu       /* bit17 WRAP_1 M_AHB, bit18 WRAP_1 S_AHB, bit23 WRAP1 S2 */
++/* GCC (Linux gcc-sm6375.c), as offsets into the pages above */
++#define GG_VOTE          0x00cu         /* 0x7900c: bit17 WRAP_1 M_AHB, bit18 WRAP_1 S_AHB, bit23 WRAP1 S2 */
 +#define GG_VOTE_BITS     ((1u << 17) | (1u << 18) | (1u << 23))
-+#define GG_M_AHB_HALT    0x53004u
-+#define GG_S_AHB_HALT    0x53008u
-+#define GG_S2_HALT       0x53278u
-+#define GG_S2_RCG        0x5327cu
++#define GG_M_AHB_HALT    0x004u         /* 0x53004 */
++#define GG_S_AHB_HALT    0x008u         /* 0x53008 */
++#define GG_S2_HALT       0x278u         /* 0x53278 */
++#define GG_S2_RCG        0x27cu         /* 0x5327c (+4 CFG, +0x14 DFSR: still inside the page) */
 +
 +#define GG_GPIO_SDA      19u
-+#define GG_GPIO_SCL      20u
++#define GG_GPIO_SCL      20u            /* the TLMM window maps these two pins only */
 +#define GG_FUNC_QUP12    1u
 +
 +/* GENI serial engine */
@@ -143,7 +148,7 @@
 +#define MM_SOC           0x2cu          /* % */
 +#define MM_DESIGN_CAP    0x3cu          /* mAh */
 +
-+static vm_offset_t gg_gcc, gg_tlmm, gg_se;
++static vm_offset_t gg_vote, gg_qup1, gg_tlmm, gg_se;
 +static bool gg_ready, gg_tried;
 +static unsigned gg_errors_logged;
 +
@@ -167,32 +172,33 @@
 +gg_gpio_i2c(unsigned n)
 +{
 +	/* function qup12, pull-up (3), 2 mA; claim an eGPIO for the application processor (as sweet_touch) */
-+	uint32_t cur = gg_rd(gg_tlmm, n * 0x1000u);
++	uint32_t off = (n - GG_GPIO_SDA) * 0x1000u;
++	uint32_t cur = gg_rd(gg_tlmm, off);
 +	uint32_t v = 3u | (GG_FUNC_QUP12 << 2) | (0u << 6);
 +	if (cur & (1u << 11)) {
 +		v |= 1u << 12;
 +	}
-+	gg_wr(gg_tlmm, n * 0x1000u, v);
++	gg_wr(gg_tlmm, off, v);
 +}
 +
 +static bool
 +gg_clocks_on(void)
 +{
-+	gg_wr(gg_gcc, GG_VOTE, gg_rd(gg_gcc, GG_VOTE) | GG_VOTE_BITS);
++	gg_wr(gg_vote, GG_VOTE, gg_rd(gg_vote, GG_VOTE) | GG_VOTE_BITS);
 +	delay(2000);
-+	uint32_t cfg = gg_rd(gg_gcc, GG_S2_RCG + 4u);
-+	bool dfs = gg_rd(gg_gcc, GG_S2_RCG + 0x14u) & 1u;
++	uint32_t cfg = gg_rd(gg_qup1, GG_S2_RCG + 4u);
++	bool dfs = gg_rd(gg_qup1, GG_S2_RCG + 0x14u) & 1u;
 +	if (!dfs) {
 +		/* not in DFS mode: XO (19.2 MHz), divider 1, the source the 100 kHz timing below assumes */
-+		gg_wr(gg_gcc, GG_S2_RCG + 4u, 1u);
-+		gg_wr(gg_gcc, GG_S2_RCG, gg_rd(gg_gcc, GG_S2_RCG) | 1u);
-+		for (unsigned i = 0; i < 1000 && (gg_rd(gg_gcc, GG_S2_RCG) & 1u); i++) {
++		gg_wr(gg_qup1, GG_S2_RCG + 4u, 1u);
++		gg_wr(gg_qup1, GG_S2_RCG, gg_rd(gg_qup1, GG_S2_RCG) | 1u);
++		for (unsigned i = 0; i < 1000 && (gg_rd(gg_qup1, GG_S2_RCG) & 1u); i++) {
 +			delay(10);
 +		}
-+		gg_wr(gg_gcc, GG_S2_RCG, gg_rd(gg_gcc, GG_S2_RCG) | 2u);
++		gg_wr(gg_qup1, GG_S2_RCG, gg_rd(gg_qup1, GG_S2_RCG) | 2u);
 +		delay(1000);
 +	}
-+	uint32_t m = gg_rd(gg_gcc, GG_M_AHB_HALT), s = gg_rd(gg_gcc, GG_S_AHB_HALT), c = gg_rd(gg_gcc, GG_S2_HALT);
++	uint32_t m = gg_rd(gg_qup1, GG_M_AHB_HALT), s = gg_rd(gg_qup1, GG_S_AHB_HALT), c = gg_rd(gg_qup1, GG_S2_HALT);
 +	printf("SWEET GAUGE: QUP1 clocks mahb=%#x sahb=%#x s2=%#x (rcg cfg %#x%s)\n", m, s, c, cfg,
 +	    dfs ? ", DFS" : "");
 +	return !((m | s | c) & (1u << 31));
@@ -327,10 +333,11 @@
 +		printf("SWEET GAUGE: disabled (sweetgauge=0)\n");
 +		return -1;
 +	}
-+	gg_gcc = ml_io_map(GG_GCC_PA, GG_GCC_SIZE);
-+	gg_tlmm = ml_io_map(GG_TLMM_PA, GG_TLMM_SIZE);
++	gg_vote = ml_io_map(GG_GCC_PA + GG_GCC_VOTE_PAGE, 0x1000);
++	gg_qup1 = ml_io_map(GG_GCC_PA + GG_GCC_QUP1_PAGE, 0x1000);
++	gg_tlmm = ml_io_map(GG_TLMM_PA + GG_GPIO_SDA * 0x1000u, 0x2000);
 +	gg_se = ml_io_map(GG_SE_PA, GG_SE_SIZE);
-+	if (!gg_gcc || !gg_tlmm || !gg_se) {
++	if (!gg_vote || !gg_qup1 || !gg_tlmm || !gg_se) {
 +		printf("SWEET GAUGE: mapping failed\n");
 +		return -1;
 +	}
