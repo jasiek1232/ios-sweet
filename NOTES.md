@@ -90,6 +90,17 @@
   - phone/wifi = ios-flame's phone/wifi imported unchanged (commit "import ios-flame phone/wifi"), so the port is
     a diff on top; not built. New phone/wifi/pmemtool.c (`pmem r ADDR [N]`, `pmem w ADDR V`, `pmem list`) built by
     the new workflow wifi.yml (artifact wifi-userland: bin/pmem; scp to /private/var/local/bin/pmem).
+    **pmem works (observed 21:19):** `pmem r 0x44110a0 4` -> 0020016b 0060017a 00a0017a 00e0017a (TSENS0 s0-s3,
+    valid, 36.3 / 37.8 C). NOTE: wifi.yml had to be added to main as well before `gh workflow run` found it.
+  - Modem plumbing (miami.dts, observed): qcom,mss@06000000 pil-tz-generic pas-id 4, memory-region mpss_wlan
+    0x8b800000 (256 MB), xo + vdd_cx (pmr735a_s2_level RPM-SMD, init level 0x180, proxy-consumer = already held),
+    wdog SPI 0x133, smp2p-in bits 0-3/7 (err-fatal, proxy-unvote, err-ready, stop-ack, shutdown-ack), smp2p-out
+    "master-kernel" bit 0 = force-stop. GLINK modem edge "mpss": transport smem, IPCC client 2 signal 0
+    (mboxes <ipcc 2 0>), channels IPCRTR (QRTR), DS, glink_ssr. SMP2P modem: smem items 435 (in) / 428 (out), IPCC
+    client 2 signal 2. IPCC at 0x208000 (SPI 0x14e). SMEM 0x80900000 2 MB, TCSR mutex syscon 0x340000 (lock 3).
+    No AOSS QMP on this SoC (ios-flame's qmp step does not apply).
+  - First port diff: smem.h SMEM_BASE 0x80900000, smem.c TCSR_MUTEX 0x340000. New phone/wifi/wlprobe.c (read-only:
+    smem_dump/smem_list, SMP2P 435/428, GLINK items 478-480; no alloc, no lock, no MMIO).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

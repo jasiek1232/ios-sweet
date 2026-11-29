@@ -12,7 +12,8 @@
 #include "pmem.h"
 #include "smem.h"
 
-#define TCSR_MUTEX(n)	(0x1f40000ull + 0x1000ull * (n))
+/* miami (SM6375): DT hwlock syscon@340000 (0x20000 = 32 locks x 0x1000); ios-flame sm8150: 0x1f40000 */
+#define TCSR_MUTEX(n)	(0x340000ull + 0x1000ull * (n))
 #define SMEM_HWLOCK	3
 #define APPS_PROC_ID	1
 

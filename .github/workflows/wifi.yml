@@ -1,11 +1,12 @@
 name: wifi
 
 # Phone-side programs for the Wi-Fi bring-up (branch wifi), iOS 16 arm64, ad-hoc signed like ssh.yml's.
-#   pmem   read / write physical memory through /dev/pmem (kernel patch 0131): `pmem r ADDR [N]`, `pmem w ADDR V`
+#   pmem     read / write physical memory through /dev/pmem (kernel patch 0131): `pmem r ADDR [N]`, `pmem w ADDR V`
+#   wlprobe  READ-ONLY: SMEM header/partitions/items, modem SMP2P and GLINK items (miami addresses; writes nothing)
 # phone/wifi also holds ios-flame's wland (Pixel 4 / SM8150), imported unchanged: it is NOT built here until its
 # hardware addresses are ported to miami (SM6375) - run on this phone as it is, it would touch the wrong registers.
-# Output: artifact "wifi-userland" (wifi-userland.tar.gz): bin/pmem. Install by hand over SSH:
-#   scp -O bin/pmem root@192.168.7.2:/private/var/local/bin/pmem
+# Output: artifact "wifi-userland" (wifi-userland.tar.gz): bin/pmem, bin/wlprobe. Install by hand over SSH:
+#   scp -O bin/* root@192.168.7.2:/private/var/local/bin/
 
 on:
   workflow_dispatch:
@@ -36,6 +37,10 @@ jobs:
         run: |
           mkdir -p out/bin
           "$IOS_CC" -O2 -Wall -Wextra -Werror -Wno-unused-parameter -o out/bin/pmem phone/wifi/pmemtool.c phone/wifi/pmem.c
+
+      - name: wlprobe
+        run: |
+          "$IOS_CC" -O2 -Wall -Wextra -Werror -Wno-unused-parameter -o out/bin/wlprobe phone/wifi/wlprobe.c phone/wifi/smem.c phone/wifi/pmem.c
 
       - name: Sign and package
         run: |
