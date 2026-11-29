@@ -82,6 +82,15 @@ if [[ -d $stage/SweetMetal2.bundle ]]; then
 		done < <(ls -t "$layout")
 	done
 	shopt -u nullglob
+	# No Bluetooth here (bluetoothd off): mediaserverd's BTAudioHALPlugin retried the lookup of
+	# com.apple.BTAudioHALPlugin.xpc in a loop, ~0.5 CPU in mediaserverd + ~0.3-0.7 in launchd at idle (log110-112).
+	# Same as sweet-root-tweaks.py's audio step, for images made before it.
+	hal="$mnt/System/Library/Audio/Plug-Ins/HAL"
+	if [[ -d $hal/BTAudioHALPlugin.driver ]]; then
+		mkdir -p "$hal.disabled"
+		mv "$hal/BTAudioHALPlugin.driver" "$hal.disabled/"
+		echo "BTAudioHALPlugin.driver -> System/Library/Audio/Plug-Ins/HAL.disabled"
+	fi
 # optional: TU_DEBUG_OPTS=sysmem sudo ./metal-install.sh ...  -> Turnip options + log (/var/local/turnip-<proc>.log) in every Metal client
 if [[ -n ${TU_DEBUG_OPTS:-} ]]; then
 	printf '%s\n' "$TU_DEBUG_OPTS" > "$mnt/private/var/local/mtl2-tu-debug"; chmod 644 "$mnt/private/var/local/mtl2-tu-debug"

@@ -61,6 +61,23 @@
   idle #0-#3 ~65 %, #3 ~77 %, #4 ~90 %, #5-#7 ~98 % of the minute. So cpu0-2 each ~34 % busy, cpu3 ~23 %, cpu4 ~10 %,
   cpu5-7 idle: ~1.4 CPUs of steady work spread over the A55s, not one spinning thread. 0130 revised in place: idle
   threads are summed as "idle" and skipped, a `SWEET TOP: by process` line sums all threads per process, 10 rows.
+- **Idle load found (log110, 0130 revised, observed):** ~0.9 CPUs busy at idle: mediaserverd[28] one thread (tid
+  465) a flat 47.6 % every minute; launchd[1] 23-71 % in short-lived threads (new tids each minute) while almost
+  nothing is exec'd; kernel_task ~6 %, SpringBoard ~1.7 %, backboardd ~0.4 %. Both user threads stop at
+  libsystem_kernel addresses (syscall return). Guess (unverified): mediaserverd retries a Mach lookup of a service
+  we turned off (bluetoothd / locationd) in a tight loop, and launchd answers each one. Next: spindump of
+  mediaserverd + its os_log (sweet-oslog.sh).
+- **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
+  System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
+  little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
+  launchd ~0 %. Left: kernel_task ~5.6 %, SpringBoard ~2.5 % (commcenter.xpc retries, among others). Now in
+  sweet-root-tweaks.py (audio step) and metal-install.sh (for existing images).
+- **CONFIRMED (spindump + os_log, 17:13):** mediaserverd's dispatch queue "com.apple.BTAudioHALPlugin" (2.33 s CPU
+  in 5 s) sits in libxpc blocked on launchd; launchd logs `failed lookup: name = com.apple.BTAudioHALPlugin.xpc,
+  requestor = mediaserverd[28], error = 3: No such process` in a loop ("Last log repeated N times"). The service is
+  gone because Bluetooth is off (bluetoothd disabled; no BT hardware support). Fix: move the BTAudioHALPlugin bundle
+  out of mediaserverd's HAL plug-in folder (as VirtualAudio.plugin before). Smaller, same pattern: SpringBoard
+  retries `com.apple.commcenter.xpc` (CommCenter not running) - ~1.7 % CPU, left for later.
 - **Patch 0130:** `SWEET TOP:` lines once a minute (after the THERMAL summary): the 8 threads
   that used the most CPU in that minute (osfmk/arm64/sweet_cpuload.c sweet_cpu_top: tasks_threads_lock + global
   thread list, recount_thread_time_mach deltas per thread id), with process[pid], tid, pthread name and where it
