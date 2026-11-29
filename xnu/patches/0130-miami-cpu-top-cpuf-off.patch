@@ -1,6 +1,6 @@
 --- a/osfmk/arm64/sweet_cpuload.c
 +++ b/osfmk/arm64/sweet_cpuload.c
-@@ -20,3 +20,169 @@
+@@ -20,3 +20,227 @@
  	recount_processor_usage(&processor_array[cpu]->pr_recount, &usage, &idle);
  	return idle;
  }
@@ -34,7 +34,8 @@
 +void sweet_cpu_top(unsigned int show);
 +
 +#define TOP_SLOTS  2048u
-+#define TOP_MAX    8u
++#define TOP_MAX    10u
++#define TOP_PROCS  96u
 +
 +struct top_slot {
 +	uint64_t tid;           /* 0: free */
@@ -50,7 +51,15 @@
 +	uint64_t at[5];
 +};
 +
++struct top_proc {
++	int pid;
++	unsigned threads;
++	uint64_t delta;
++	char name[20];
++};
++
 +static struct top_slot top_slots[TOP_SLOTS];
++static struct top_proc top_procs[TOP_PROCS];
 +static struct top_row top_rows[TOP_MAX];
 +static uint32_t top_round;
 +static uint64_t top_last;
@@ -112,8 +121,8 @@
 +void
 +sweet_cpu_top(unsigned int show)
 +{
-+	uint64_t now = mach_absolute_time(), wall = top_last ? now - top_last : 0;
-+	unsigned n = 0, total = 0;
++	uint64_t now = mach_absolute_time(), wall = top_last ? now - top_last : 0, idle = 0;
++	unsigned n = 0, total = 0, nprocs = 0;
 +	if (show > TOP_MAX) {
 +		show = TOP_MAX;
 +	}
@@ -124,6 +133,7 @@
 +	queue_iterate(&threads, th, thread_t, threads) {
 +		total++;
 +		bool fresh = false;
++		bool idle_thread = (th->options & TH_OPT_IDLE_THREAD) != 0;
 +		uint64_t t = recount_thread_time_mach(th);
 +		struct top_slot *s = top_find(th->thread_id, &fresh);
 +		if (!s) {
@@ -132,7 +142,32 @@
 +		uint64_t delta = fresh || t < s->mach ? (top_round > 1u ? t : 0) : t - s->mach;
 +		s->mach = t;
 +		s->round = top_round;
-+		if (!wall || !show || !delta || (n == show && delta <= top_rows[n - 1].delta)) {
++		if (!wall || !show || !delta) {
++			continue;
++		}
++		if (idle_thread) {              /* the per-CPU idle threads: their time is idle time */
++			idle += delta;
++			continue;
++		}
++		task_t task = get_threadtask(th);
++		struct proc *p = task ? get_bsdtask_info(task) : NULL;
++		int pid = p ? proc_pid(p) : -1;
++		unsigned k = 0;
++		while (k < nprocs && top_procs[k].pid != pid) {
++			k++;
++		}
++		if (k == nprocs && nprocs < TOP_PROCS) {
++			top_procs[k].pid = pid;
++			top_procs[k].threads = 0;
++			top_procs[k].delta = 0;
++			strlcpy(top_procs[k].name, p ? proc_name_address(p) : "?", sizeof(top_procs[k].name));
++			nprocs++;
++		}
++		if (k < nprocs) {
++			top_procs[k].threads++;
++			top_procs[k].delta += delta;
++		}
++		if (n == show && delta <= top_rows[n - 1].delta) {
 +			continue;
 +		}
 +		unsigned at = n < show ? n++ : n - 1;
@@ -141,12 +176,10 @@
 +			at--;
 +		}
 +		struct top_row *r = &top_rows[at];
-+		task_t task = get_threadtask(th);
-+		struct proc *p = task ? get_bsdtask_info(task) : NULL;
 +		r->delta = delta;
 +		r->tid = th->thread_id;
 +		r->kernel = task == kernel_task;
-+		r->pid = p ? proc_pid(p) : -1;
++		r->pid = pid;
 +		strlcpy(r->proc, p ? proc_name_address(p) : "?", sizeof(r->proc));
 +		char name[MAXTHREADNAMESIZE];
 +		name[0] = '\0';
@@ -160,9 +193,34 @@
 +	if (!wall) {
 +		return;
 +	}
-+	uint64_t ns = 0;
++	uint64_t ns = 0, busy = 0;
 +	absolutetime_to_nanoseconds(wall, &ns);
-+	printf("SWEET TOP: %u threads, busiest over %llu s (%% of one CPU):\n", total, ns / 1000000000ull);
++	for (unsigned i = 0; i < nprocs; i++) {
++		busy += top_procs[i].delta;
++	}
++	unsigned bpm = (unsigned)(busy * 1000u / wall), ipm = (unsigned)(idle * 1000u / wall);
++	printf("SWEET TOP: %u threads over %llu s: busy %u.%u CPUs, idle %u.%u CPUs (all CPUs; %% below = of one CPU)\n",
++	    total, ns / 1000000000ull, bpm / 1000u, bpm % 1000u / 100u, ipm / 1000u, ipm % 1000u / 100u);
++	/* the processes that used the most, all their threads together */
++	char line[220];
++	unsigned used = 0;
++	line[0] = '\0';
++	for (unsigned shown = 0; shown < 8u; shown++) {
++		unsigned best = TOP_PROCS;
++		for (unsigned i = 0; i < nprocs; i++) {
++			if (top_procs[i].delta && (best == TOP_PROCS || top_procs[i].delta > top_procs[best].delta)) {
++				best = i;
++			}
++		}
++		if (best == TOP_PROCS || used >= sizeof(line)) {
++			break;
++		}
++		unsigned pm = (unsigned)(top_procs[best].delta * 1000u / wall);
++		used += (unsigned)snprintf(line + used, sizeof(line) - used, " %s[%d] %u.%u%% (%u)", top_procs[best].name,
++		    top_procs[best].pid, pm / 10u, pm % 10u, top_procs[best].threads);
++		top_procs[best].delta = 0;
++	}
++	printf("SWEET TOP: by process (threads that ran):%s\n", line);
 +	for (unsigned i = 0; i < n; i++) {
 +		struct top_row *r = &top_rows[i];
 +		unsigned pm = (unsigned)(r->delta * 1000u / wall);

@@ -57,7 +57,11 @@
   loop, touch polls every 4 ms (~100 us of SPI) - neither explains ~45 %. Also found: the touch driver's old
   g_cpufreq_thread (sweetcpuf, default 1) set both clusters to their turbo rows ~4 s after touch start and ran
   busy-loop benchmarks, behind the 0129 governor's back.
-- **Patch 0130 (offline, not booted):** `SWEET TOP:` lines once a minute (after the THERMAL summary): the 8 threads
+- **0130 first run (log109, observed):** all 8 rows were the per-CPU idle threads (recount counts their time):
+  idle #0-#3 ~65 %, #3 ~77 %, #4 ~90 %, #5-#7 ~98 % of the minute. So cpu0-2 each ~34 % busy, cpu3 ~23 %, cpu4 ~10 %,
+  cpu5-7 idle: ~1.4 CPUs of steady work spread over the A55s, not one spinning thread. 0130 revised in place: idle
+  threads are summed as "idle" and skipped, a `SWEET TOP: by process` line sums all threads per process, 10 rows.
+- **Patch 0130:** `SWEET TOP:` lines once a minute (after the THERMAL summary): the 8 threads
   that used the most CPU in that minute (osfmk/arm64/sweet_cpuload.c sweet_cpu_top: tasks_threads_lock + global
   thread list, recount_thread_time_mach deltas per thread id), with process[pid], tid, pthread name and where it
   stopped (user: saved pc/lr, slid; kernel: saved lr + 3 fp frames, unslid). sweettop=0 off, sweettop=N rows.
