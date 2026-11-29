@@ -53,14 +53,17 @@
   file header (from the DT thermal zones: GPU trip 95 C, CPU 110 C). Boot-args: `sweetthermal=0|1|2` (off / on /
   summary every 5 s), `sweetcpufreq=0|1|2` (read only / governor / max). Unverified: that HLOS may read TSENS SROT
   and write EPSS perf_state on this firmware (Linux does both); what perf state the firmware leaves.
-- **Idle drain, SweetMetal2 thread in backboardd (~750-1100 wakeups/s):** stack is thread start -> 3 bridge frames
-  -> 2 Rust std frames -> libsystem_c -> libsystem_kernel, i.e. std::thread::sleep -> nanosleep in a loop (a condvar
-  wait would be libsystem_pthread). Pinned sources (metal2vulkan 720ef1ce runtime, ios-flame bridge) have no
-  short sleep outside tests except exit_guard's 1 ms POLL, which only runs in the atexit hook - so not found by
-  reading. Turnip is a separate dylib (its WAIT_ANY usleep(200) in turnip-darwin-kmd can't be these frames).
-  build.sh strips local symbols, so metal.yml now also uploads `metal-symbols` (unstripped SweetMetal2, ld64 map,
-  dSYM); `tools/sweet-a2s.py MAP OFFSET...` names offsets. Frame offsets from the report: 0xeb9190 (thread start)
-  0x3cb598 0x3b4f0c 0x310470 0xecb304 0xec7310 (only valid for a byte-identical SweetMetal2).
+- **"Idle drain" in backboardd = boot-time shader-cache sweep (observed 2026-11-29 with metal-symbols + sweet-a2s.py;
+  phone's SweetMetal2 differs from the new build in 77 bytes, same size, so offsets valid):** thread start ->
+  exit_guard::spawn(shader_cache::worker::Worker::start) -> shader_cache::store::Store::scan + 0x57c ->
+  std fs ReadDir::next -> readdir. Not a sleep. The worker's startup sweep stats every file of every build folder in
+  /var/local/m2v-cache/<proc>/v1/<build> (backboardd: 1897 + 262 files in 2 builds, 31 MB); on polled UFS that is
+  ~45000 wakeups in ~68 s. Every wakeups report (11-28 14:39, 15:32, 16:31, 19:41; 11-29 12:22) is one such burst
+  right after a boot - not a steady idle drain (the 750/s figure was that burst's average). Cap is 25 GiB, so
+  evictions never run. Build ID = hash of the runtime's sources (this_build()), not of the binary: a rebuild of the
+  same pin keeps its cache. metal-install.sh now keeps only the newest build folder per process. Steady idle load:
+  read the per-minute `SWEET THERMAL:` summary (load % per cluster) from 0129. Possible next step: skip the
+  startup sweep (it only enforces the 25 GiB cap).
   Also seen while reading: the kernel GPU fence wait (sweet_gpu_wait) has no interrupt: it spins up to 30 ms
   (delay(20)) then polls every 1 ms - costs CPU while frames render, not at idle. GPU runs at sweetgpumhz always
   (no GPU DCVS).
