@@ -16,7 +16,10 @@ screen (image versions v8-v14 in NOTES.md):
                   (on iOS they live on the data volume)
   migration       LastSystemVersion so DataMigration does not run for an hour
                   on every boot
-  audio           VirtualAudio HAL plug-in disabled (mediaserverd crash)
+  audio           VirtualAudio HAL plug-in disabled (mediaserverd crash);
+                  BTAudioHALPlugin disabled (no Bluetooth: mediaserverd retried
+                  the lookup of com.apple.BTAudioHALPlugin.xpc in a loop, ~0.8
+                  CPUs with launchd)
   MediaToolbox    StartRecorderServer=false (camera filter prewarm calls a
                   NULL OpenGL function without a GPU -> mediaserverd crash loop)
   SpringBoard     BKNoWatchdogs (one slow CPU path, no scene-create watchdog
@@ -114,6 +117,12 @@ def audio(root):
         os.makedirs(dst_dir, exist_ok=True)
         shutil.move(src, dst_dir)
         print('VirtualAudio.plugin disabled')
+    src = os.path.join(root, 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver')
+    dst_dir = os.path.join(root, 'System/Library/Audio/Plug-Ins/HAL.disabled')
+    if os.path.exists(src):
+        os.makedirs(dst_dir, exist_ok=True)
+        shutil.move(src, dst_dir)
+        print('BTAudioHALPlugin.driver disabled')
     for conf in glob.glob(os.path.join(root, 'System/Library/Frameworks/MediaToolbox.framework/*/SubServerConfiguration.plist')):
         st = os.stat(conf)
         data = load(conf)

@@ -1,0 +1,307 @@
+--- a/osfmk/arm64/sweet_cpuload.c
++++ b/osfmk/arm64/sweet_cpuload.c
+@@ -20,3 +20,227 @@
+ 	recount_processor_usage(&processor_array[cpu]->pr_recount, &usage, &idle);
+ 	return idle;
+ }
++
++/*
++ * 0130: the threads that used the most CPU since the last call, for bsd/dev/sweet_thermal.c's once-a-minute log
++ * (`SWEET TOP:` lines; this port has no ps/top). Walks the global thread list under tasks_threads_lock and diffs
++ * recount_thread_time_mach() against the previous call (kept per thread id). For each thread printed: its
++ * process, pid, thread id and pthread name, the share of one CPU it used, and where it last stopped: a user
++ * thread's saved user pc / lr (shared cache addresses, slid), a kernel thread's saved kernel lr and three frame
++ * pointer frames, unslid (name them with the kernel image, e.g. `nm -n kernel.development.sweet`). A thread on a
++ * CPU right now shows where it stopped before.
++ */
++#include <kern/thread.h>
++#include <kern/task.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/misc_protos.h>
++#include <mach/mach_time.h>
++#include <mach/vm_param.h>
++#include <string.h>
++
++struct proc;
++
++extern queue_head_t threads;
++extern lck_mtx_t tasks_threads_lock;
++extern char *proc_name_address(struct proc *p);
++extern int proc_pid(struct proc *p);
++extern void bsd_getthreadname(void *uth, char *buffer);
++
++void sweet_cpu_top(unsigned int show);
++
++#define TOP_SLOTS  2048u
++#define TOP_MAX    10u
++#define TOP_PROCS  96u
++
++struct top_slot {
++	uint64_t tid;           /* 0: free */
++	uint64_t mach;          /* recount_thread_time_mach at the last call */
++	uint32_t round;         /* the last call that saw it */
++};
++
++struct top_row {
++	uint64_t delta, tid;
++	int pid;
++	bool kernel;
++	char proc[20], name[32];
++	uint64_t at[5];
++};
++
++struct top_proc {
++	int pid;
++	unsigned threads;
++	uint64_t delta;
++	char name[20];
++};
++
++static struct top_slot top_slots[TOP_SLOTS];
++static struct top_proc top_procs[TOP_PROCS];
++static struct top_row top_rows[TOP_MAX];
++static uint32_t top_round;
++static uint64_t top_last;
++
++static struct top_slot *
++top_find(uint64_t tid, bool *fresh)
++{
++	unsigned h = (unsigned)(tid * 0x9e3779b97f4a7c15ull >> 53) % TOP_SLOTS, free_at = TOP_SLOTS;
++	for (unsigned i = 0; i < 16u; i++) {
++		struct top_slot *s = &top_slots[(h + i) % TOP_SLOTS];
++		if (s->tid == tid) {
++			*fresh = false;
++			return s;
++		}
++		if (free_at == TOP_SLOTS && (s->tid == 0 || s->round + 2u < top_round)) {
++			free_at = (h + i) % TOP_SLOTS;
++		}
++	}
++	if (free_at == TOP_SLOTS) {
++		return NULL;
++	}
++	*fresh = true;
++	top_slots[free_at].tid = tid;
++	return &top_slots[free_at];
++}
++
++static void
++top_where(thread_t th, struct top_row *r)
++{
++	bzero(r->at, sizeof(r->at));
++	if (!r->kernel) {
++		arm_saved_state_t *u = th->machine.upcb;
++		if (u) {
++			r->at[0] = get_saved_state_pc(u);
++			r->at[1] = get_saved_state_lr(u);
++		}
++		return;
++	}
++	vm_offset_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
++	if (!lo || th->state & TH_TERMINATE) {
++		return;
++	}
++	struct arm_kernel_saved_state *ss = &thread_get_kernel_state(th)->machine.ss;
++	uint64_t fp = ss->fp;
++	r->at[0] = VM_KERNEL_UNSLIDE(ss->lr);
++	for (unsigned i = 1; i < 5u; i++) {
++		if (fp < lo || fp + 16u > hi || (fp & 15u)) {
++			break;
++		}
++		uint64_t next = ((uint64_t *)fp)[0], lr = ((uint64_t *)fp)[1];
++		r->at[i] = VM_KERNEL_UNSLIDE(lr);
++		if (next <= fp) {
++			break;
++		}
++		fp = next;
++	}
++}
++
++void
++sweet_cpu_top(unsigned int show)
++{
++	uint64_t now = mach_absolute_time(), wall = top_last ? now - top_last : 0, idle = 0;
++	unsigned n = 0, total = 0, nprocs = 0;
++	if (show > TOP_MAX) {
++		show = TOP_MAX;
++	}
++	top_last = now;
++	top_round++;
++	lck_mtx_lock(&tasks_threads_lock);
++	thread_t th;
++	queue_iterate(&threads, th, thread_t, threads) {
++		total++;
++		bool fresh = false;
++		bool idle_thread = (th->options & TH_OPT_IDLE_THREAD) != 0;
++		uint64_t t = recount_thread_time_mach(th);
++		struct top_slot *s = top_find(th->thread_id, &fresh);
++		if (!s) {
++			continue;
++		}
++		uint64_t delta = fresh || t < s->mach ? (top_round > 1u ? t : 0) : t - s->mach;
++		s->mach = t;
++		s->round = top_round;
++		if (!wall || !show || !delta) {
++			continue;
++		}
++		if (idle_thread) {              /* the per-CPU idle threads: their time is idle time */
++			idle += delta;
++			continue;
++		}
++		task_t task = get_threadtask(th);
++		struct proc *p = task ? get_bsdtask_info(task) : NULL;
++		int pid = p ? proc_pid(p) : -1;
++		unsigned k = 0;
++		while (k < nprocs && top_procs[k].pid != pid) {
++			k++;
++		}
++		if (k == nprocs && nprocs < TOP_PROCS) {
++			top_procs[k].pid = pid;
++			top_procs[k].threads = 0;
++			top_procs[k].delta = 0;
++			strlcpy(top_procs[k].name, p ? proc_name_address(p) : "?", sizeof(top_procs[k].name));
++			nprocs++;
++		}
++		if (k < nprocs) {
++			top_procs[k].threads++;
++			top_procs[k].delta += delta;
++		}
++		if (n == show && delta <= top_rows[n - 1].delta) {
++			continue;
++		}
++		unsigned at = n < show ? n++ : n - 1;
++		while (at > 0 && top_rows[at - 1].delta < delta) {
++			top_rows[at] = top_rows[at - 1];
++			at--;
++		}
++		struct top_row *r = &top_rows[at];
++		r->delta = delta;
++		r->tid = th->thread_id;
++		r->kernel = task == kernel_task;
++		r->pid = pid;
++		strlcpy(r->proc, p ? proc_name_address(p) : "?", sizeof(r->proc));
++		char name[MAXTHREADNAMESIZE];
++		name[0] = '\0';
++		if (get_bsdthread_info(th)) {
++			bsd_getthreadname(get_bsdthread_info(th), name);
++		}
++		strlcpy(r->name, name, sizeof(r->name));
++		top_where(th, r);
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	if (!wall) {
++		return;
++	}
++	uint64_t ns = 0, busy = 0;
++	absolutetime_to_nanoseconds(wall, &ns);
++	for (unsigned i = 0; i < nprocs; i++) {
++		busy += top_procs[i].delta;
++	}
++	unsigned bpm = (unsigned)(busy * 1000u / wall), ipm = (unsigned)(idle * 1000u / wall);
++	printf("SWEET TOP: %u threads over %llu s: busy %u.%u CPUs, idle %u.%u CPUs (all CPUs; %% below = of one CPU)\n",
++	    total, ns / 1000000000ull, bpm / 1000u, bpm % 1000u / 100u, ipm / 1000u, ipm % 1000u / 100u);
++	/* the processes that used the most, all their threads together */
++	char line[220];
++	unsigned used = 0;
++	line[0] = '\0';
++	for (unsigned shown = 0; shown < 8u; shown++) {
++		unsigned best = TOP_PROCS;
++		for (unsigned i = 0; i < nprocs; i++) {
++			if (top_procs[i].delta && (best == TOP_PROCS || top_procs[i].delta > top_procs[best].delta)) {
++				best = i;
++			}
++		}
++		if (best == TOP_PROCS || used >= sizeof(line)) {
++			break;
++		}
++		unsigned pm = (unsigned)(top_procs[best].delta * 1000u / wall);
++		used += (unsigned)snprintf(line + used, sizeof(line) - used, " %s[%d] %u.%u%% (%u)", top_procs[best].name,
++		    top_procs[best].pid, pm / 10u, pm % 10u, top_procs[best].threads);
++		top_procs[best].delta = 0;
++	}
++	printf("SWEET TOP: by process (threads that ran):%s\n", line);
++	for (unsigned i = 0; i < n; i++) {
++		struct top_row *r = &top_rows[i];
++		unsigned pm = (unsigned)(r->delta * 1000u / wall);
++		printf("SWEET TOP: %3u.%u%% %s[%d] tid %llu '%s' %s 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n", pm / 10u, pm % 10u,
++		    r->proc, r->pid, r->tid, r->name, r->kernel ? "k" : "u", r->at[0], r->at[1], r->at[2], r->at[3], r->at[4]);
++	}
++}
+--- a/bsd/dev/sweet_thermal.c
++++ b/bsd/dev/sweet_thermal.c
+@@ -45,6 +45,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern uint64_t sweet_cpu_idle_mach(unsigned int cpu);  /* osfmk/arm64/sweet_cpuload.c */
++extern void sweet_cpu_top(unsigned int show);           /* the same: `SWEET TOP:` lines (0130) */
+ 
+ #define TH_TICK_MS       100u
+ #define TH_TEMP_TICKS    10u            /* temperatures once a second */
+@@ -258,6 +259,16 @@
+ ep_governor(struct th_dom *d, uint64_t wall)
+ {
+ 	unsigned load = 0;
++	/* 0130: something else wrote the perf state (the touch driver's old sweetcpuf code did, at boot): ask again */
++	uint32_t row = th_rd(d->base, EP_PERF_STATE);
++	if (row != d->row[d->cur]) {
++		static unsigned said;
++		if (said++ < 4u) {
++			printf("SWEET CPUFREQ: %s perf state was changed to row %u behind the governor: back to %u MHz\n",
++			    d->name, row, d->mhz[d->cur]);
++		}
++		ep_ask(d, d->cur);
++	}
+ 	for (unsigned k = 0; k < d->count && k < 8; k++) {
+ 		uint64_t idle = sweet_cpu_idle_mach(d->first + k);
+ 		if (idle == UINT64_MAX) {
+@@ -445,9 +456,13 @@
+ __attribute__((noreturn)) static void
+ th_main(void *arg __unused, wait_result_t wr __unused)
+ {
+-	int mode = 1;
++	int mode = 1, top = 8;
+ 	(void)PE_parse_boot_argn("sweetthermal", &mode, sizeof(mode));
++	(void)PE_parse_boot_argn("sweettop", &top, sizeof(top));
+ 	unsigned log_every = mode == 2 ? 50u : 600u;
++	if (top > 0) {
++		sweet_cpu_top(0);       /* first call: only the starting point */
++	}
+ 	ts_dump();
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		if (th_dom[i].base) {
+@@ -477,6 +492,9 @@
+ 		}
+ 		if (tick % log_every == 0) {
+ 			th_summary(&t);
++			if (top > 0) {
++				sweet_cpu_top((unsigned)top);
++			}
+ 		}
+ 	}
+ }
+--- a/bsd/dev/sweet_touch_gt9916.c
++++ b/bsd/dev/sweet_touch_gt9916.c
+@@ -717,7 +717,9 @@
+  * (entry & 0xff) * 19.2 MHz), and the requested LUT index at +0x320. Nothing
+  * else ever writes it here, so the clusters sit wherever ABL left them (A55 at
+  * step 6 of 9 = 1517 MHz, A76 at step 0 = 691 MHz). Boot-arg sweetcpuf:
+- * 0 = leave alone, 1 (default) = top step, N>=2 = step N-2.
++ * 0 = leave alone, 1 = top step, N>=2 = step N-2.
++ * 0130: bsd/dev/sweet_thermal.c's governor owns the perf state now, so this (and its busy-loop benchmarks) runs
++ * only when sweetcpuf is given on the command line.
+  */
+ static void
+ g_cpufreq_thread(void *arg, wait_result_t w)
+@@ -726,7 +728,10 @@
+ 	vm_offset_t dom[2] = { 0, 0 };
+ 	(void)arg;
+ 	(void)w;
+-	PE_parse_boot_argn("sweetcpuf", &mode, sizeof(mode));
++	if (!PE_parse_boot_argn("sweetcpuf", &mode, sizeof(mode))) {
++		(void)thread_terminate(current_thread());
++		return;
++	}
+ 	g_wait(4000);
+ 	for (int d = 0; d < 2; d++) {
+ 		uint64_t pa = d ? 0x0fd92000ULL : 0x0fd91000ULL;

@@ -62,6 +62,35 @@ if [[ -d $stage/SweetMetal2.bundle ]]; then
 	printf 'SpringBoard\n' > "$mnt/private/var/local/mtl2-clients"
 	chown 0:0 "$mnt/private/var/local/mtl2-clients"; chmod 644 "$mnt/private/var/local/mtl2-clients"
 	install -d -o 0 -g 0 -m 777 "$mnt/private/var/local/m2v-cache"
+	# Each metal2vulkan runtime build keeps its own folder (m2v-cache/[PROC/]v1/BUILD, BUILD = a hash of the runtime's
+	# sources), and its startup sweep stats every file of every build: on the polled UFS that was ~45000 wakeups in
+	# backboardd over the first ~70 s of every boot. Old builds are never read again (they go only after 30 days
+	# unused), so keep the most recently written build per process and remove the others. Same runtime sources =
+	# same BUILD, so a rebuild of the same pin keeps its cache.
+	shopt -s nullglob
+	for layout in "$mnt"/private/var/local/m2v-cache/v1 "$mnt"/private/var/local/m2v-cache/*/v1; do
+		[[ -d $layout ]] || continue
+		first=1
+		while IFS= read -r build; do
+			if (( first )); then
+				first=0
+				echo "m2v-cache: keeping ${layout#"$mnt"}/$build"
+				continue
+			fi
+			echo "m2v-cache: removing old build ${layout#"$mnt"}/$build"
+			rm -rf -- "${layout:?}/$build"
+		done < <(ls -t "$layout")
+	done
+	shopt -u nullglob
+	# No Bluetooth here (bluetoothd off): mediaserverd's BTAudioHALPlugin retried the lookup of
+	# com.apple.BTAudioHALPlugin.xpc in a loop, ~0.5 CPU in mediaserverd + ~0.3-0.7 in launchd at idle (log110-112).
+	# Same as sweet-root-tweaks.py's audio step, for images made before it.
+	hal="$mnt/System/Library/Audio/Plug-Ins/HAL"
+	if [[ -d $hal/BTAudioHALPlugin.driver ]]; then
+		mkdir -p "$hal.disabled"
+		mv "$hal/BTAudioHALPlugin.driver" "$hal.disabled/"
+		echo "BTAudioHALPlugin.driver -> System/Library/Audio/Plug-Ins/HAL.disabled"
+	fi
 # optional: TU_DEBUG_OPTS=sysmem sudo ./metal-install.sh ...  -> Turnip options + log (/var/local/turnip-<proc>.log) in every Metal client
 if [[ -n ${TU_DEBUG_OPTS:-} ]]; then
 	printf '%s\n' "$TU_DEBUG_OPTS" > "$mnt/private/var/local/mtl2-tu-debug"; chmod 644 "$mnt/private/var/local/mtl2-tu-debug"
@@ -177,7 +206,8 @@ fi
 
 # launchd jobs to turn off (labels; see tools/sweet-launchd.py list). Default: the ones that hang apps here
 # (no modem, Bluetooth, GPS/Wi-Fi or FairPlay hardware). JOBS_OFF= (empty) keeps all of them.
-JOBS_OFF=${JOBS_OFF-com.apple.voicemail.vmd com.apple.bluetoothd com.apple.locationd com.apple.fairplayd.H2}
+# lskdd and nanotimekitcompaniond (no paired watch): launchd relaunched them ~57 and ~7 times a minute (log106).
+JOBS_OFF=${JOBS_OFF-com.apple.voicemail.vmd com.apple.bluetoothd com.apple.locationd com.apple.fairplayd.H2 com.apple.lskdd com.apple.nanotimekitcompaniond}
 export JOBS_OFF
 echo "== launchd job"
 M2V="$mnt/private/var/local/metal2/m2vtest" python3 - "$mnt/System/Library/xpc/launchd.plist" <<'PY'

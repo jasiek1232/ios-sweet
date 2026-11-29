@@ -1,0 +1,727 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@
+ bsd/dev/sweet_rpm.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_gauge.c			standard
++bsd/dev/sweet_thermal.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -41,6 +41,7 @@
+ osfmk/arm/arm_init.c	optional config_pmap_ppl
+ osfmk/arm64/arm_vm_init.c	optional config_pmap_ppl
+ osfmk/arm64/sweet_early.c	standard
++osfmk/arm64/sweet_cpuload.c	standard
+ osfmk/arm64/arm64_hypercall.c	standard
+ osfmk/arm/io_map.c		standard
+ osfmk/arm64/loose_ends.c	standard
+--- a/bsd/dev/sweet_gauge.h
++++ b/bsd/dev/sweet_gauge.h
+@@ -19,6 +19,10 @@
+ };
+ int sweet_gauge_init(void);     /* 0 when the gauge answers; boot-arg sweetgauge=0 skips it */
+ int sweet_gauge_read(struct sweet_gauge_sample *s);
++/* 0129, for bsd/dev/sweet_thermal.c (any thread: no I2C here, the next sweet_gauge_read() acts) */
++#define SWEET_GAUGE_NO_TEMP (-100000)
++int sweet_gauge_battery_c10(void);      /* battery temperature of the last read, 0.1 C (SWEET_GAUGE_NO_TEMP: none) */
++void sweet_gauge_charge_hold(bool hold); /* pause charging while the phone is too hot */
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/bsd/dev/sweet_gauge.c
++++ b/bsd/dev/sweet_gauge.c
+@@ -387,6 +387,82 @@
+ }
+ 
+ /*
++ * 0129 charge temperature limits (Li-ion JEITA: no charging below 0 C or above 45 C). sweet_gauge_read()
++ * pauses the BQ25890 (REG03 CHG_CONFIG off) when the cell is out of that range or bsd/dev/sweet_thermal.c asks
++ * (sweet_gauge_charge_hold: SoC too hot), and turns charging back on - only if it was the one that paused it -
++ * once the cell is back between 3 and 42 C and no hold is asked. While paused, CHG_CONFIG is checked on every
++ * poll: with its watchdog running the chip would reset REG03 to its default (charging on) after 40 s.
++ */
++#define GG_HOT_C10       450
++#define GG_WARM_C10      420
++#define GG_COLD_C10      0
++#define GG_COOL_C10      30
++#define GG_C10(t)        ((t) < 0 ? "-" : ""), ((t) < 0 ? -(t) : (t)) / 10, ((t) < 0 ? -(t) : (t)) % 10
++static volatile int gg_temp_c10 = SWEET_GAUGE_NO_TEMP;
++static volatile bool gg_hold_soc;
++static bool gg_hold_temp, gg_paused, gg_bq_ok;
++
++int
++sweet_gauge_battery_c10(void)
++{
++	return gg_temp_c10;
++}
++
++void
++sweet_gauge_charge_hold(bool hold)
++{
++	gg_hold_soc = hold;
++}
++
++static void
++gg_charge_policy(int temp_c10)
++{
++	if (gg_charger != 1) {          /* BQ25890 only */
++		return;
++	}
++	if (gg_hold_temp) {
++		if (temp_c10 <= GG_WARM_C10 && temp_c10 >= GG_COOL_C10) {
++			gg_hold_temp = false;
++		}
++	} else if (temp_c10 >= GG_HOT_C10 || temp_c10 < GG_COLD_C10) {
++		gg_hold_temp = true;
++	}
++	bool soc = gg_hold_soc, hold = gg_hold_temp || soc;
++	if (!hold && !gg_paused) {
++		return;
++	}
++	if (!gg_bq_ok) {
++		uint8_t pn;
++		unsigned id;
++		if (gg_read(0x6a, 0x14, &pn, 1) || ((id = (pn >> 3) & 7u) != 3u && id != 4u)) {
++			return;
++		}
++		gg_bq_ok = true;
++	}
++	uint8_t r03;
++	if (gg_read(0x6a, 0x03, &r03, 1)) {
++		return;
++	}
++	if (hold) {
++		if (r03 & 0x10u) {
++			int e = gg_write8(0x6a, 0x03, (uint8_t)(r03 & ~0x10u));
++			if (!gg_paused || e) {
++				printf("SWEET CHARGER: charging paused: battery %s%d.%d C%s (%s)\n", GG_C10(temp_c10),
++				    soc && !gg_hold_temp ? ", SoC too hot" : gg_hold_temp ? ", outside 0-45 C" : "",
++				    e ? "write failed" : "ok");
++			}
++			gg_paused = gg_paused || !e;
++		}
++	} else if (gg_paused) {
++		int e = gg_write8(0x6a, 0x03, (uint8_t)(r03 | 0x40u | 0x10u));
++		printf("SWEET CHARGER: charging resumed: battery %s%d.%d C (%s)\n", GG_C10(temp_c10), e ? "write failed" : "ok");
++		if (!e) {
++			gg_paused = false;
++		}
++	}
++}
++
++/*
+  * sweetcharge=1: turn charging on without touching voltage / current limits (the chip's own defaults stay).
+  * sweetcharge=2: also the charge voltage Motorola's DT gives this 4.45 V cell (ti,bq2589x,charge-voltage = 4450):
+  * after a reset the BQ25890 is at 4208 mV (REG06 0x5e), below the battery (4.32-4.40 V), so it flags
+@@ -408,6 +484,7 @@
+ 		return;
+ 	}
+ 	printf("SWEET CHARGER: REG14 %#x: PN %u (%s)\n", pn, id, id == 3u ? "TI BQ25890" : "BQ25890-compatible");
++	gg_bq_ok = true;
+ 	uint8_t r00, r03, r06, r07;
+ 	if (gg_read(0x6a, 0x00, &r00, 1) || gg_read(0x6a, 0x03, &r03, 1) || gg_read(0x6a, 0x06, &r06, 1) ||
+ 	    gg_read(0x6a, 0x07, &r07, 1)) {
+@@ -528,6 +605,7 @@
+ 	s->mv = mv;
+ 	s->ma = -(int)(int16_t)cur;                     /* IOPMPowerSource: negative = discharging */
+ 	s->temp_c10 = (int)temp - 2731;                 /* 0.1 K -> 0.1 C */
++	gg_temp_c10 = s->temp_c10;
+ 	s->flags = flags;
+ 	s->full_mah = full;
+ 	s->design_mah = design;
+@@ -546,6 +624,10 @@
+ 		s->external = s->ma > 20;
+ 		s->charging = s->ma > 20;
+ 	}
++	gg_charge_policy(s->temp_c10);
++	if (gg_paused) {
++		s->charging = false;
++	}
+ 	s->discharging = !s->external;
+ 	if (gg_last_external != (int)s->external) {
+ 		if (gg_last_external >= 0) {
+--- /dev/null
++++ b/bsd/dev/sweet_thermal.h
+@@ -0,0 +1,11 @@
++/* miami thermal protection + CPU frequency governor (bsd/dev/sweet_thermal.c, 0129). */
++#ifndef SWEET_THERMAL_H
++#define SWEET_THERMAL_H
++#ifdef __cplusplus
++extern "C" {
++#endif
++void sweet_thermal_start(void);         /* once, from thread context; boot-arg sweetthermal=0 skips it */
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/bsd/dev/sweet_thermal.c
+@@ -0,0 +1,521 @@
++/*
++ * miami (Motorola Edge 30 Neo, SM6375) thermal protection and CPU frequency governor (0129).
++ *
++ * Nothing in this port set CPU frequencies or watched temperatures before: the CPUs ran at whatever level the
++ * boot firmware left, and the GPU at sweetgpumhz however hot it got. One kernel thread, every 100 ms:
++ *
++ *  - CPU frequency: the two EPSS frequency domains of the DT's qcom,cpufreq-hw node (0xfd91000: cpu0-5 A55,
++ *    0xfd92000: cpu6-7 A78), registers after Linux qcom-cpufreq-hw.c (epss_soc_data). Their lookup table is read
++ *    once; turbo rows (core count 1) are left out, as Linux leaves boost off. A schedutil-like governor asks the
++ *    lowest frequency >= 1.25 x the busiest CPU's load, jumps to the top above 80 %, and steps down only after
++ *    300 ms of lower demand. Load is idle time from recount (osfmk/arm64/sweet_cpuload.c). The firmware does the
++ *    voltage (CPR) and its own hardware limits (LMh): the OS only writes a perf state index, as Linux does.
++ *    The first write is checked: if the domain's state register does not follow, that domain is left alone.
++ *    sweetcpufreq=0: read only (log the tables); 1: governor (default); 2: always the highest allowed entry.
++ *
++ *  - Temperatures, once a second: TSENS v2 (DT qcom,tsens26xx, TM at 0x4411000 / 0x4413000; per sensor
++ *    status 0xa0 + 4 n: [11:0] signed 0.1 C, bit 21 valid; after Linux tsens-v2.c). DT thermal zones: TSENS0
++ *    sensors 1-6 cpu0-5, 7-8 cpuss, 9-12 the A78s, 13-14 GPU; TSENS1 3 ddr, 4 q6, 5 camera, 6-9 modem,
++ *    10 video. Battery from the fuel gauge (sweet_gauge.c, read every 10 s by SweetBattery).
++ *
++ *  - Policy (stock DT: GPU step trip 95 C, CPU step trip 110 C, hardware reset higher up):
++ *    CPU >= 95 C or battery >= 44 C: lower the CPU cap one table entry a second (A78s first); back up one a
++ *    second at CPU <= 85 C and battery <= 41 C. GPU >= 95 C or battery >= 44 C: GPU clock one step down
++ *    (GX_GFX3D RCG divider /3, /4, /5 of PLL0 at its boot rate: the rail stays where sweetgpumhz put it, so a
++ *    lower clock is always safe), back up at <= 85 C / 41 C. Any SoC sensor >= 100 C asks the charger to pause
++ *    (until <= 90 C). Critical (SoC >= 110 C or battery >= 55 C): everything to its lowest at once. The
++ *    charger also pauses on the battery's own temperature (outside 0-45 C, sweet_gauge.c).
++ *    There is no power-off path on this port; TSENS's own critical reset (set up by the firmware) stays the
++ *    last resort.
++ *
++ *  Log: tables and sensors at start, `SWEET THERMAL:` on every cap change and a summary once a minute
++ *  (sweetthermal=2: every 5 s). sweetthermal=0 skips all of it.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include "sweet_gauge.h"
++#include "sweet_thermal.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern uint64_t sweet_cpu_idle_mach(unsigned int cpu);  /* osfmk/arm64/sweet_cpuload.c */
++
++#define TH_TICK_MS       100u
++#define TH_TEMP_TICKS    10u            /* temperatures once a second */
++#define TH_NONE          (-100000)
++
++static inline uint32_t
++th_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++th_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* "%s%d.%d" of a 0.1 C value */
++#define TH_C10(t)        ((t) < 0 ? "-" : ""), ((t) < 0 ? -(t) : (t)) / 10, ((t) < 0 ? -(t) : (t)) % 10
++
++/* ---- TSENS ---- */
++
++#define TS_SROT_VER      0x000u
++#define TS_SROT_CTRL     0x004u
++#define TS_STATUS(n)     (0x0a0u + 4u * (n))
++#define TS_VALID         (1u << 21)
++
++static const uint32_t ts_pa[2] = { 0x04410000u, 0x04412000u };     /* SROT; TM is the next page */
++/* the sensors the DT's thermal zones use (others are shown at start but never steer the policy) */
++static const uint16_t ts_used[2] = { 0x7ffeu /* 1-14 */, 0x07f8u /* 3-10 */ };
++static vm_offset_t ts_srot[2], ts_tm[2];
++
++static bool
++ts_read(unsigned c, unsigned n, int *c10)
++{
++	for (int i = 0; i < 3; i++) {   /* Linux: a reading in progress has VALID clear, retry */
++		uint32_t v = th_rd(ts_tm[c], TS_STATUS(n));
++		if (v & TS_VALID) {
++			int t = (int)(v & 0xfffu);
++			if (t & 0x800) {
++				t -= 0x1000;
++			}
++			if (t < -400 || t > 1500) {
++				return false;
++			}
++			*c10 = t;
++			return true;
++		}
++	}
++	return false;
++}
++
++struct th_temps {
++	int cpu, gpu, other, soc, bat;  /* hottest of each group, 0.1 C; TH_NONE if none read */
++};
++
++static void
++th_read_temps(struct th_temps *t)
++{
++	t->cpu = t->gpu = t->other = TH_NONE;
++	for (unsigned c = 0; c < 2; c++) {
++		if (!ts_tm[c]) {
++			continue;
++		}
++		for (unsigned n = 0; n < 16; n++) {
++			int v;
++			if (!(ts_used[c] & (1u << n)) || !ts_read(c, n, &v)) {
++				continue;
++			}
++			int *slot = c == 1 ? &t->other : (n >= 13 && n <= 14) ? &t->gpu : (n >= 1 && n <= 12) ? &t->cpu : &t->other;
++			if (v > *slot) {
++				*slot = v;
++			}
++		}
++	}
++	t->soc = t->cpu > t->gpu ? t->cpu : t->gpu;
++	if (t->other > t->soc) {
++		t->soc = t->other;
++	}
++	t->bat = sweet_gauge_battery_c10();
++	if (t->bat == SWEET_GAUGE_NO_TEMP) {
++		t->bat = TH_NONE;
++	}
++}
++
++static void
++ts_dump(void)
++{
++	for (unsigned c = 0; c < 2; c++) {
++		if (!ts_tm[c]) {
++			continue;
++		}
++		char line[240];
++		unsigned used = 0;
++		for (unsigned n = 0; n < 16 && used < sizeof(line); n++) {
++			int v;
++			if (ts_read(c, n, &v)) {
++				used += (unsigned)snprintf(line + used, sizeof(line) - used, " %u:%s%d.%d", n, TH_C10(v));
++			} else {
++				used += (unsigned)snprintf(line + used, sizeof(line) - used, " %u:--", n);
++			}
++		}
++		printf("SWEET THERMAL: tsens%u ver %#x ctrl %#x, C:%s\n", c, th_rd(ts_srot[c], TS_SROT_VER),
++		    th_rd(ts_srot[c], TS_SROT_CTRL), line);
++	}
++}
++
++/* ---- CPU frequency (EPSS) ---- */
++
++#define EP_ENABLE        0x000u
++#define EP_DOMAIN_STATE  0x020u         /* [7:0] L value of the frequency running now (after hardware limits) */
++#define EP_DCVS_CTRL     0x0b0u
++#define EP_FREQ_LUT      0x100u
++#define EP_VOLT_LUT      0x200u
++#define EP_PERF_STATE    0x320u         /* the OS's request: a LUT row */
++#define EP_LUT_ROWS      12u            /* DT qcom,lut-max-entries */
++
++struct th_dom {
++	const char *name;
++	uint32_t pa;
++	unsigned first, count;          /* XNU cpu numbers */
++	vm_offset_t base;
++	unsigned n;                     /* usable entries, increasing */
++	unsigned row[EP_LUT_ROWS], mhz[EP_LUT_ROWS];
++	unsigned cur, cap;              /* entry asked now; highest entry the thermal policy allows */
++	unsigned low_ticks;             /* ticks the governor has wanted less than cur */
++	unsigned load;                  /* busiest CPU of the domain over the last tick, % */
++	bool on;                        /* this thread writes its perf state */
++	uint64_t idle[8];
++};
++
++static struct th_dom th_dom[2] = {
++	{ .name = "little", .pa = 0x0fd91000u, .first = 0, .count = 6 },
++	{ .name = "big", .pa = 0x0fd92000u, .first = 6, .count = 2 },
++};
++static int th_cpufreq = 1;
++static uint64_t th_last_tick;
++
++static unsigned
++ep_state_mhz(struct th_dom *d)
++{
++	return (th_rd(d->base, EP_DOMAIN_STATE) & 0xffu) * 192u / 10u;
++}
++
++static void
++ep_parse(struct th_dom *d)
++{
++	char line[300];
++	unsigned used = 0, prev = 0;
++	for (unsigned i = 0; i < EP_LUT_ROWS && used < sizeof(line); i++) {
++		uint32_t f = th_rd(d->base, EP_FREQ_LUT + 4u * i), v = th_rd(d->base, EP_VOLT_LUT + 4u * i);
++		unsigned mhz = (f >> 30) ? (f & 0xffu) * 192u / 10u : 300u;   /* source 0: the 300 MHz alternate clock */
++		unsigned cores = (v >> 16) & 7u;
++		used += (unsigned)snprintf(line + used, sizeof(line) - used, " %u:%u/%u%s", i, mhz, v & 0xfffu,
++		    cores == 1u ? "T" : "");
++		if (i > 0 && mhz == prev) {
++			break;                  /* a repeated row ends the table */
++		}
++		prev = mhz;
++		if (cores == 1u || mhz < 100u || mhz > 3500u || (d->n && mhz <= d->mhz[d->n - 1])) {
++			continue;               /* turbo (boost) rows and anything not increasing */
++		}
++		d->row[d->n] = i;
++		d->mhz[d->n] = mhz;
++		d->n++;
++	}
++	printf("SWEET CPUFREQ: %s (cpu%u-%u) enable %#x dcvs %#x perf_state %u, running %u MHz; LUT row:MHz/mV%s\n",
++	    d->name, d->first, d->first + d->count - 1, th_rd(d->base, EP_ENABLE), th_rd(d->base, EP_DCVS_CTRL),
++	    th_rd(d->base, EP_PERF_STATE), ep_state_mhz(d), line);
++}
++
++static void
++ep_ask(struct th_dom *d, unsigned entry)
++{
++	d->cur = entry;
++	th_wr(d->base, EP_PERF_STATE, d->row[entry]);
++}
++
++/* Write one perf state and see the running frequency follow; otherwise give the domain back to the firmware. */
++static void
++ep_start(struct th_dom *d)
++{
++	if (d->n < 2) {
++		printf("SWEET CPUFREQ: %s: %u usable LUT entries, not scaling it\n", d->name, d->n);
++		return;
++	}
++	unsigned boot_row = th_rd(d->base, EP_PERF_STATE), before = ep_state_mhz(d);
++	unsigned test = before > (d->mhz[0] + d->mhz[d->n - 1]) / 2 ? 0 : d->n - 1;
++	ep_ask(d, test);
++	unsigned after = before;
++	for (int i = 0; i < 50 && (after = ep_state_mhz(d)) == before; i++) {
++		delay(200);
++	}
++	bool follows = after != before && (test == 0 ? after < before : after > before);
++	printf("SWEET CPUFREQ: %s: asked %u MHz: running %u -> %u MHz (%s)\n", d->name, d->mhz[test], before, after,
++	    follows ? "follows" : "does NOT follow: left to the firmware");
++	if (!follows) {
++		th_wr(d->base, EP_PERF_STATE, boot_row);
++		return;
++	}
++	d->cap = d->n - 1;
++	d->on = true;
++	for (unsigned k = 0; k < d->count && k < 8; k++) {
++		d->idle[k] = sweet_cpu_idle_mach(d->first + k);
++	}
++	ep_ask(d, th_cpufreq == 2 ? d->cap : test);
++}
++
++static void
++ep_governor(struct th_dom *d, uint64_t wall)
++{
++	unsigned load = 0;
++	for (unsigned k = 0; k < d->count && k < 8; k++) {
++		uint64_t idle = sweet_cpu_idle_mach(d->first + k);
++		if (idle == UINT64_MAX) {
++			continue;
++		}
++		uint64_t di = idle - d->idle[k];
++		d->idle[k] = idle;
++		if (wall == 0 || di > wall) {
++			continue;
++		}
++		unsigned u = (unsigned)((wall - di) * 100u / wall);
++		if (u > load) {
++			load = u;
++		}
++	}
++	d->load = load;
++	unsigned want;
++	if (th_cpufreq == 2 || load >= 80u) {
++		want = d->cap;
++	} else {
++		unsigned ran = d->mhz[d->cur], now = ep_state_mhz(d);
++		if (now && now < ran) {
++			ran = now;              /* a hardware limit was holding it lower */
++		}
++		unsigned need = ran * load * 125u / 10000u;
++		for (want = 0; want < d->cap && d->mhz[want] < need; want++) {
++		}
++	}
++	if (want > d->cap) {
++		want = d->cap;
++	}
++	if (want >= d->cur || d->cur > d->cap) {
++		d->low_ticks = 0;
++		if (want != d->cur) {
++			ep_ask(d, want);
++		}
++	} else if (++d->low_ticks >= 3u) {
++		d->low_ticks = 0;
++		ep_ask(d, want);
++	}
++}
++
++/* ---- GPU clock (GPUCC GX_GFX3D RCG, source PLL0) ---- */
++
++#define GX_PLL_PA        0x05990000u    /* PLL0: L_VAL +0x04, ALPHA +0x40 */
++#define GX_RCG_PA        0x05991000u    /* GX_GFX3D_SRC: CMD +0x1c, CFG +0x20 ([4:0] divider 2d-1, [10:8] source) */
++#define GX_CMD           0x01cu
++#define GX_CFG           0x020u
++
++static vm_offset_t gx_pll, gx_rcg;
++static unsigned gx_base, gx_applied, gx_level, gx_stuck;
++static const unsigned gx_field[4] = { 0, 5, 7, 9 };            /* level 1-3: /3, /4, /5 */
++
++static unsigned
++gx_mhz(unsigned field)
++{
++	uint64_t l = th_rd(gx_pll, 0x04) & 0xffffu, a = th_rd(gx_pll, 0x40) & 0xffffu;
++	uint64_t khz = 19200u * l + ((19200u * a) >> 16);
++	return (unsigned)(khz * 2u / (field + 1u) / 1000u);
++}
++
++static void
++gx_tick(void)
++{
++	if (!gx_rcg || gx_stuck >= 3u) {
++		return;
++	}
++	uint32_t cfg = th_rd(gx_rcg, GX_CFG);
++	if (((cfg >> 8) & 7u) != 1u) {
++		return;                         /* not on PLL0: the GPU is not set up (yet) */
++	}
++	unsigned cur = cfg & 0x1fu;
++	if (cur != gx_applied) {                /* the GPU driver set it (boot, recovery) */
++		gx_base = cur;
++		gx_applied = cur;
++	}
++	unsigned want = gx_level && gx_field[gx_level] > gx_base ? gx_field[gx_level] : gx_base;
++	if (want == cur) {
++		return;
++	}
++	th_wr(gx_rcg, GX_CFG, (cfg & ~0x1fu) | want);
++	th_wr(gx_rcg, GX_CMD, th_rd(gx_rcg, GX_CMD) | 1u);
++	for (int i = 0; i < 500 && (th_rd(gx_rcg, GX_CMD) & 1u); i++) {
++		delay(2);
++	}
++	if (th_rd(gx_rcg, GX_CMD) & 1u) {
++		th_wr(gx_rcg, GX_CFG, cfg);     /* the update did not take: put the old divider back */
++		printf("SWEET THERMAL: GPU clock update stuck (CMD %#x)%s\n", th_rd(gx_rcg, GX_CMD),
++		    ++gx_stuck >= 3u ? ", not throttling the GPU any more" : "");
++		return;
++	}
++	gx_applied = want;
++	printf("SWEET THERMAL: GPU %u -> %u MHz (level %u)\n", gx_mhz(cur), gx_mhz(want), gx_level);
++}
++
++/* ---- policy ---- */
++
++static bool th_hot, th_critical, th_hold;
++
++static void
++th_policy(const struct th_temps *t)
++{
++	bool critical = th_critical ? (t->soc > 1000 || t->bat > 500) : (t->soc >= 1100 || t->bat >= 550);
++	if (critical != th_critical) {
++		th_critical = critical;
++		printf("SWEET THERMAL: %s: SoC %s%d.%d C, battery %s%d.%d C\n", critical ? "CRITICAL, all to lowest" :
++		    "critical over", TH_C10(t->soc), TH_C10(t->bat));
++	}
++	bool hold = th_hold ? t->soc > 900 : t->soc >= 1000;
++	if (hold != th_hold) {
++		th_hold = hold;
++		sweet_gauge_charge_hold(hold);
++		printf("SWEET THERMAL: SoC %s%d.%d C: charging %s\n", TH_C10(t->soc), hold ? "paused" : "allowed again");
++	}
++	bool bat_hot = t->bat >= 440, bat_cool = t->bat <= 410;
++	/* CPU cap: one entry a second, the A78s first down and last up */
++	struct th_dom *big = &th_dom[1], *little = &th_dom[0];
++	bool changed = false;
++	if (critical) {
++		for (unsigned i = 0; i < 2; i++) {
++			changed |= th_dom[i].on && th_dom[i].cap != 0;
++			th_dom[i].cap = 0;
++		}
++	} else if (t->cpu >= 950 || bat_hot) {
++		if (big->on && big->cap > 0) {
++			big->cap--;
++			changed = true;
++		} else if (little->on && little->cap > 0) {
++			little->cap--;
++			changed = true;
++		}
++	} else if (t->cpu <= 850 && bat_cool) {
++		if (little->on && little->cap + 1 < little->n) {
++			little->cap++;
++			changed = true;
++		} else if (big->on && big->cap + 1 < big->n) {
++			big->cap++;
++			changed = true;
++		}
++	}
++	if (changed) {
++		printf("SWEET THERMAL: CPU %s%d.%d C battery %s%d.%d C: cap little %u MHz, big %u MHz\n", TH_C10(t->cpu),
++		    TH_C10(t->bat), little->on ? little->mhz[little->cap] : 0, big->on ? big->mhz[big->cap] : 0);
++	}
++	if (critical) {
++		gx_level = 3;
++	} else if ((t->gpu >= 950 || bat_hot) && gx_level < 3) {
++		gx_level++;
++	} else if (t->gpu <= 850 && bat_cool && gx_level > 0) {
++		gx_level--;
++	}
++	th_hot = t->cpu >= 950 || t->gpu >= 950 || bat_hot;
++}
++
++static void
++th_summary(const struct th_temps *t)
++{
++	char d[2][64];
++	for (unsigned i = 0; i < 2; i++) {
++		struct th_dom *x = &th_dom[i];
++		if (x->on) {
++			snprintf(d[i], sizeof(d[i]), "%u MHz (asked %u, cap %u, load %u%%)", ep_state_mhz(x), x->mhz[x->cur],
++			    x->mhz[x->cap], x->load);
++		} else {
++			snprintf(d[i], sizeof(d[i]), "%u MHz (firmware)", x->base ? ep_state_mhz(x) : 0);
++		}
++	}
++	uint32_t cfg = gx_rcg ? th_rd(gx_rcg, GX_CFG) : 0;
++	printf("SWEET THERMAL: cpu %s%d.%d gpu %s%d.%d other %s%d.%d battery %s%d.%d C | little %s | big %s | GPU %u MHz\n",
++	    TH_C10(t->cpu), TH_C10(t->gpu), TH_C10(t->other), TH_C10(t->bat), d[0], d[1],
++	    ((cfg >> 8) & 7u) == 1u ? gx_mhz(cfg & 0x1fu) : 0);
++}
++
++static int th_chan;
++
++static void
++th_sleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&th_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++__attribute__((noreturn)) static void
++th_main(void *arg __unused, wait_result_t wr __unused)
++{
++	int mode = 1;
++	(void)PE_parse_boot_argn("sweetthermal", &mode, sizeof(mode));
++	unsigned log_every = mode == 2 ? 50u : 600u;
++	ts_dump();
++	for (unsigned i = 0; i < 2; i++) {
++		if (th_dom[i].base) {
++			ep_parse(&th_dom[i]);
++			if (th_cpufreq) {
++				ep_start(&th_dom[i]);
++			}
++		}
++	}
++	th_last_tick = mach_absolute_time();
++	struct th_temps t;
++	th_read_temps(&t);
++	th_summary(&t);
++	for (unsigned tick = 1;; tick++) {
++		th_sleep(TH_TICK_MS);
++		uint64_t now = mach_absolute_time(), wall = now - th_last_tick;
++		th_last_tick = now;
++		for (unsigned i = 0; i < 2; i++) {
++			if (th_dom[i].on) {
++				ep_governor(&th_dom[i], wall);
++			}
++		}
++		if (tick % TH_TEMP_TICKS == 0) {
++			th_read_temps(&t);
++			th_policy(&t);
++			gx_tick();
++		}
++		if (tick % log_every == 0) {
++			th_summary(&t);
++		}
++	}
++}
++
++void
++sweet_thermal_start(void)
++{
++	static bool started;
++	if (started) {
++		return;
++	}
++	started = true;
++	int mode = 1;
++	(void)PE_parse_boot_argn("sweetthermal", &mode, sizeof(mode));
++	if (!mode) {
++		printf("SWEET THERMAL: off (sweetthermal=0)\n");
++		return;
++	}
++	(void)PE_parse_boot_argn("sweetcpufreq", &th_cpufreq, sizeof(th_cpufreq));
++	for (unsigned c = 0; c < 2; c++) {
++		ts_srot[c] = ml_io_map(ts_pa[c], 0x1000);
++		ts_tm[c] = ml_io_map(ts_pa[c] + 0x1000u, 0x1000);
++		if (!ts_srot[c] || !ts_tm[c]) {
++			ts_srot[c] = ts_tm[c] = 0;
++		}
++	}
++	for (unsigned i = 0; i < 2; i++) {
++		th_dom[i].base = ml_io_map(th_dom[i].pa, 0x1000);
++	}
++	gx_pll = ml_io_map(GX_PLL_PA, 0x1000);
++	gx_rcg = ml_io_map(GX_RCG_PA, 0x1000);
++	if (!gx_pll || !gx_rcg) {
++		gx_rcg = 0;
++	}
++	thread_t thread;
++	if (kernel_thread_start(th_main, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("SWEET THERMAL: kernel_thread_start failed\n");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+--- /dev/null
++++ b/osfmk/arm64/sweet_cpuload.c
+@@ -0,0 +1,22 @@
++/*
++ * 0129: per-CPU idle time for the CPU frequency governor in bsd/dev/sweet_thermal.c. struct processor and
++ * recount are osfmk-private (MACH_KERNEL_PRIVATE), so bsd code asks here. processor_cpu_load_info() would do
++ * from bsd too, but it rounds each category down to 10 ms ticks: over a 100 ms window that is +-10-20 % noise.
++ */
++#include <kern/processor.h>
++#include <kern/recount.h>
++
++uint64_t sweet_cpu_idle_mach(unsigned int cpu);
++
++/* Mach time this CPU has spent idle since boot (up to now if it is idle now); UINT64_MAX if it does not exist. */
++uint64_t
++sweet_cpu_idle_mach(unsigned int cpu)
++{
++	if (cpu >= MAX_SCHED_CPUS || processor_array[cpu] == PROCESSOR_NULL) {
++		return UINT64_MAX;
++	}
++	struct recount_usage usage = { 0 };
++	uint64_t idle = 0;
++	recount_processor_usage(&processor_array[cpu]->pr_recount, &usage, &idle);
++	return idle;
++}
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -18,6 +18,7 @@
+ extern "C" int sweet_spmi_find_battery(void);
+ /* bsd/dev/sweet_gauge.c (0128): miami's MM8013C10 fuel gauge on GENI I2C */
+ #include "../../../bsd/dev/sweet_gauge.h"
++#include "../../../bsd/dev/sweet_thermal.h"
+ 
+ /* 0127: the PMIC slave with the charger + QG (PM6150 = 0 on sweet, PM7250B on miami); set in start() */
+ static unsigned sBatSid;
+@@ -311,6 +312,8 @@
+ 	}
+ 	IOLog("SWEET BATTERY: %s\n", fGauge ? "reading the MM8013 fuel gauge every 10 s" :
+ 	    fReal ? "reading the PMIC every 30 s" : "static 100%");
++	/* 0129: temperatures, CPU frequency and thermal limits (its battery temperature comes from these polls) */
++	sweet_thermal_start();
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {

@@ -2,6 +2,149 @@
 
 ## Agent handoff / active work (2026-10-15, latest)
 
+### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
+- **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
+  (no privilege drop: Darwin lacks setresgid), dash 0.5.12 (`ac_cv_func_strchrnul=no`: strchrnul is iOS 18.4+, weak-linked
+  NULL on iOS 16 -> dash crashed at pc 0), toybox 0.8.15 macos_defconfig minus readahead (GNU sed bootstrapped from
+  scripts/prereq; macOS SDK headers via -idirafter for sys/disk.h). Packaging fails on any weak import. Installed by
+  `metal-install.sh SSH_PKG=... SSH_PUBKEY=...`. Toybox has no ps/top/sync/reboot (need /proc or Linux); `scp -O` (no SFTP).
+- **launchd jobs** live in `/System/Library/xpc/launchd.plist` (launchd_unsecure_cache=1). `tools/sweet-launchd.py --host phone
+  list|off|on|show` edits it over SSH (Disabled=true + `_SweetOff` marker). Turned off on the phone (observed fix):
+  `com.apple.voicemail.vmd` (spun a full core retrying CoreTelephony; Phone app hung on it) and `com.apple.bluetoothd`
+  (dies + respawns every 10 s with 13 Mach services registered -> clients wait forever; Settings hung on it). After this
+  Phone and Settings open. Not yet baked into metal-install (a reflash from ios16-root-booted.img would undo it).
+- **16:31 update (observed):** also turned off `com.apple.locationd` (CLHarvestController thread stuck in a raw MIG
+  reply; all its queues behind it; Date & Time's setAutomaticTimeFooter waits on it) and `com.apple.fairplayd.H2`
+  (respawns every 10 s; checkpointd's send blocked on a launchd-held port, Photos' MCCopyCheckpointValue waits on
+  checkpointd - fairplayd as the port's owner is a guess). Result: Date & Time opens; Photos no longer hangs but quits
+  right after opening (crash report requested; sweet-hang.py now also reads bug_type 309). metal-install.sh `JOBS_OFF`
+  (default: vmd bluetoothd locationd fairplayd.H2) bakes these into new images. Settings' list loader still waits in
+  SCNetworkInterfaceCopyAll -> wait_for_IOKit_to_quiesce (IOKit never quiet: some kernel service stays busy) - harmless now.
+- **Photos (16:50, observed):** SIGABRT from NSAssert `assetsDataSourceManager.dataSource.numberOfSections == 1`
+  (PXZoomableInlineHeadersDataSourceManager.m:75, found with tools/sweet-dsc-strings.py at 0x1a50d2028; `ipsw dyld
+  disass --symbol` OOMs on the VM building its symbol index). /var/mobile/Media/PhotoData has no Photos.sqlite:
+  assetsd never created the library. Next: tools/sweet-oslog.sh (pulls /var/db/uuidtext + diagnostics over SSH,
+  decodes with mandiant macos-UnifiedLogs) to read assetsd's own os_log.
+- **Photos root cause (18:51, observed in os_log via sweet-oslog.sh):** tccd grants kTCCServicePhotos (entitlement
+  com.apple.private.tcc.allow) but "Failed to issue sandbox extension for class: com.apple.tcc.kTCCServicePhotos" ->
+  client gets kTCCErrorDomain 6 -> "This application is not allowed to access Photo data" -> no PLPhotoLibrary ->
+  assertion. Cause: patch 0050's permissive "Sandbox" policy returns ENOENT for op 5 (extension issue) / 6 (consume).
+  Affects every TCC-gated service. Next: kernel patch issuing/accepting tokens; needs libsystem_sandbox's op 5/6/7
+  argument layout (requested ~/sbx-ext.txt from `sweet-dsc-strings.py --image libsystem_sandbox.dylib --match extension`).
+- **Battery hardware (observed 19:43, boot log100 + live DT):** no PMIC fuel gauge. SPMI: PM6125 (sid 0/1, REVID
+  subtype 0x2d), PMR735A (sid 4, 0x33), PMK8350 (sid 6, 0x2f); sids 2/3/8/a/c/e are mapped (PM7250B slots) but
+  every read fails. Live DT (Jan's miami-live.dtb): i2c@4c88000 (QUPv3 wrap1 SE2, "qcom,i2c-geni", gpio19/20
+  func qup12, clocks GCC 0x84/0x8e/0x8f) carries mitsumi,mm8013c10 @0x55 (fuel gauge), sgm,sgm41542 @0x3b,
+  ti,bq2589x @0x6a, ti,bq25960 master/slave (@0x67), cps4019 wireless; plus mmi,mmi-charger / chrg-manager.
+- **0128 first boot (21:45): panic** `kmem_alloc(..., 147456): failed with 3` in io_map from g_gpu_thread ->
+  g_cp_test -> g_blit_test: the gauge's whole-GCC (2 MB) + whole-TLMM maps used up the permanent I/O VA space.
+  0128 now maps only the pages it touches (GCC+0x79000, GCC+0x53000, TLMM gpio19-20, SE). Lesson: ml_io_map
+  only the needed pages.
+- **0128 second boot (22:05, log101):** no panic; gauge stopped at its clock check: `mahb=0 sahb=0x8000000a
+  s2=0x4220 (rcg cfg 0x1, DFS)`. S_AHB has HW_CTL (bit1) so CLK_OFF at idle is normal; check now ignores
+  CLK_OFF when HW_CTL is set. RCG cfg 0x1 = XO/1 (19.2 MHz) as the I2C timing assumes.
+- **0129 BOOTED OK (log106, 2026-11-29 ~15:00, observed):** no panic. TSENS reads 36-42 C (both controllers, ver
+  0x20080000). EPSS works: little boot perf_state 6 (1516 MHz), big perf_state 0 (691 MHz); both "follow". Usable
+  LUT: little 300/691/940/1113/1324/1516/1651/1708 (576 and 1804 flagged core-count 1, skipped as Linux does), big
+  691/1228/1401/1516/1651/1804/1900/2054 (940, 2208 skipped). Charging unaffected, no pauses. Governor at idle:
+  big 691 MHz load 0-8 %, little 691 MHz with the busiest A55 at 35-60 % - a steady load, not idle. Cause
+  candidate (observed counts): launchd respawns `lskdd` ~57 times a minute from ~6 min after boot (1315 execs, each
+  with an xpcproxy) and `nanotimekitcompaniond` ~7 a minute (169); the lskdd loop begins right after healthappd
+  starts. Next: turn both off with sweet-launchd.py and compare the little cluster's load.
+- **log108 (2026-11-29 ~15:45, observed):** with com.apple.lskdd + com.apple.nanotimekitcompaniond off (sweet-launchd.py)
+  the respawns are gone (0 lskdd execs, 14 xpcproxy in total) but the busiest A55 still shows 41-54 % load at
+  691 MHz: the respawn loop was not the load. Kernel drivers checked by reading: USB event thread sleeps 1 ms per
+  loop, touch polls every 4 ms (~100 us of SPI) - neither explains ~45 %. Also found: the touch driver's old
+  g_cpufreq_thread (sweetcpuf, default 1) set both clusters to their turbo rows ~4 s after touch start and ran
+  busy-loop benchmarks, behind the 0129 governor's back.
+- **0130 first run (log109, observed):** all 8 rows were the per-CPU idle threads (recount counts their time):
+  idle #0-#3 ~65 %, #3 ~77 %, #4 ~90 %, #5-#7 ~98 % of the minute. So cpu0-2 each ~34 % busy, cpu3 ~23 %, cpu4 ~10 %,
+  cpu5-7 idle: ~1.4 CPUs of steady work spread over the A55s, not one spinning thread. 0130 revised in place: idle
+  threads are summed as "idle" and skipped, a `SWEET TOP: by process` line sums all threads per process, 10 rows.
+- **Idle load found (log110, 0130 revised, observed):** ~0.9 CPUs busy at idle: mediaserverd[28] one thread (tid
+  465) a flat 47.6 % every minute; launchd[1] 23-71 % in short-lived threads (new tids each minute) while almost
+  nothing is exec'd; kernel_task ~6 %, SpringBoard ~1.7 %, backboardd ~0.4 %. Both user threads stop at
+  libsystem_kernel addresses (syscall return). Guess (unverified): mediaserverd retries a Mach lookup of a service
+  we turned off (bluetoothd / locationd) in a tight loop, and launchd answers each one. Next: spindump of
+  mediaserverd + its os_log (sweet-oslog.sh).
+- **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
+  System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
+  little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
+  launchd ~0 %. Left: kernel_task ~5.6 %, SpringBoard ~2.5 % (commcenter.xpc retries, among others). Now in
+  sweet-root-tweaks.py (audio step) and metal-install.sh (for existing images).
+- **CONFIRMED (spindump + os_log, 17:13):** mediaserverd's dispatch queue "com.apple.BTAudioHALPlugin" (2.33 s CPU
+  in 5 s) sits in libxpc blocked on launchd; launchd logs `failed lookup: name = com.apple.BTAudioHALPlugin.xpc,
+  requestor = mediaserverd[28], error = 3: No such process` in a loop ("Last log repeated N times"). The service is
+  gone because Bluetooth is off (bluetoothd disabled; no BT hardware support). Fix: move the BTAudioHALPlugin bundle
+  out of mediaserverd's HAL plug-in folder (as VirtualAudio.plugin before). Smaller, same pattern: SpringBoard
+  retries `com.apple.commcenter.xpc` (CommCenter not running) - ~1.7 % CPU, left for later.
+- **Patch 0130:** `SWEET TOP:` lines once a minute (after the THERMAL summary): the 8 threads
+  that used the most CPU in that minute (osfmk/arm64/sweet_cpuload.c sweet_cpu_top: tasks_threads_lock + global
+  thread list, recount_thread_time_mach deltas per thread id), with process[pid], tid, pthread name and where it
+  stopped (user: saved pc/lr, slid; kernel: saved lr + 3 fp frames, unslid). sweettop=0 off, sweettop=N rows.
+  The old sweetcpuf code now runs only when sweetcpuf is on the command line; the governor rewrites its perf state
+  if anything else changed it. Note: kern/thread_kernel_state.h has an #ifndef guard with no #define and arm/thread.h
+  already includes it - including it again is a redefinition error.
+- **Patch 0129 (2026-11-29, thermal + CPU frequency):** Before it nothing set CPU
+  frequencies or read a temperature. New `bsd/dev/sweet_thermal.c` (one kernel thread, 100 ms tick, started from
+  SweetBattery::start): TSENS v2 at 0x4411000/0x4413000 (DT tsens26xx; status 0xa0+4n, [11:0] 0.1 C, bit21
+  valid); EPSS cpufreq-hw at 0xfd91000 (cpu0-5) / 0xfd92000 (cpu6-7) (Linux epss_soc_data: LUT 0x100/0x200,
+  perf_state 0x320, domain_state 0x20); schedutil-like governor on recount idle time (`osfmk/arm64/sweet_cpuload.c`),
+  first write checked against domain_state; GPU throttle = GX_GFX3D RCG divider /3 /4 /5 (rail untouched);
+  charger pause in sweet_gauge.c (battery outside 0-45 C, or SoC >= 100 C). Thresholds and sensor map are in the
+  file header (from the DT thermal zones: GPU trip 95 C, CPU 110 C). Boot-args: `sweetthermal=0|1|2` (off / on /
+  summary every 5 s), `sweetcpufreq=0|1|2` (read only / governor / max). Unverified: that HLOS may read TSENS SROT
+  and write EPSS perf_state on this firmware (Linux does both); what perf state the firmware leaves.
+- **"Idle drain" in backboardd = boot-time shader-cache sweep (observed 2026-11-29 with metal-symbols + sweet-a2s.py;
+  phone's SweetMetal2 differs from the new build in 77 bytes, same size, so offsets valid):** thread start ->
+  exit_guard::spawn(shader_cache::worker::Worker::start) -> shader_cache::store::Store::scan + 0x57c ->
+  std fs ReadDir::next -> readdir. Not a sleep. The worker's startup sweep stats every file of every build folder in
+  /var/local/m2v-cache/<proc>/v1/<build> (backboardd: 1897 + 262 files in 2 builds, 31 MB); on polled UFS that is
+  ~45000 wakeups in ~68 s. Every wakeups report (11-28 14:39, 15:32, 16:31, 19:41; 11-29 12:22) is one such burst
+  right after a boot - not a steady idle drain (the 750/s figure was that burst's average). Cap is 25 GiB, so
+  evictions never run. Build ID = hash of the runtime's sources (this_build()), not of the binary: a rebuild of the
+  same pin keeps its cache. metal-install.sh now keeps only the newest build folder per process. Steady idle load:
+  read the per-minute `SWEET THERMAL:` summary (load % per cluster) from 0129. Possible next step: skip the
+  startup sweep (it only enforces the 25 GiB cap).
+  Also seen while reading: the kernel GPU fence wait (sweet_gpu_wait) has no interrupt: it spins up to 30 ms
+  (delay(20)) then polls every 1 ms - costs CPU while frames render, not at idle. GPU runs at sweetgpumhz always
+  (no GPU DCVS).
+- **CHARGING CONFIRMED by Jan 14:06** with 0128 (PN 3/4 check) + boot-arg `sweetcharge=2` (CHG_CONFIG on, HIZ off,
+  watchdog off, VREG 4448 mV; ICHG 512 mA, IINLIM 500 mA unchanged). Next options: IINLIM for wall chargers, thermal.
+- **sweetcharge=2 boot (12:11, log105): nothing written** - REG14 0x24 = PN 4, my check required PN 3 (TI
+  BQ25890). Part is a BQ25890-compatible second source (map matches). Check now accepts PN 3 or 4.
+- **Charger dump (00:32, log104):** REG00-14 `08 01 10 0c 08 44 5e 8d 03 44 b3 04 08 12 67 67 3c 98 00 08 24`:
+  CHG_CONFIG off (REG03 0x0c), VREG 4208 mV (REG06 0x5e, reset default) below the 4.45 V cell -> BAT_FAULT
+  (REG0C 0x08 = BATOVP), ICHG 512 mA, IINLIM 500 mA, watchdog already off, HIZ off; gpio92 input pulled low.
+  Added sweetcharge=2 = sweetcharge=1 + VREG 4448 mV (DT charge-voltage 4450).
+- **Not charging (00:10, log103):** charger is BQ25890 @0x6a (SGM41542 absent); status 0x24 = PG good, VBUS_STAT
+  SDP (500 mA PC port), CHRG_STAT not charging; SOC fell 100 -> 93% plugged in. No charger driver: chip keeps
+  its left-over state. 0128 now dumps REG00-14 + gpio92 (DT bq2589x_en-gpio) at boot and on plug changes, and
+  with `sweetcharge=1` (opt-in) clears EN_HIZ, sets CHG_CONFIG + WD_RST, turns the watchdog off (no VREG/ICHG
+  writes; checks REG14 PN == BQ25890 first). Awaiting dumps with and without sweetcharge=1.
+- **0128 CONFIRMED by Jan 23:40: battery percentage and plugged/unplugged/charging work.** Merged to main.
+- **0128 third boot (22:23, log102): gauge WORKS** - `MM8013 99% 4382 mV 299 mA 31.9 C flags 0x1 full 3847/4020 mAh
+  cycles 124` (SE fw 0x303 = I2C). But plug state never changed: DSG (flags bit0) was set while plugged in and
+  charging (+299 mA), so DSG is not "on battery". Now: plugged/charging/done from the charger's status byte
+  (SGM41542 @0x3b reg 0x08 or BQ25890 @0x6a reg 0x0b, same layout: PG_STAT bit2, CHRG_STAT [4:3]); probes
+  which answers; fallback current > 20 mA. Poll 10 s with the gauge; log on plug/charging/percent change.
+- **Patch 0128:** bsd/dev/sweet_gauge.c polled GENI I2C (FIFO, 100 kHz) + MM8013 reads (Linux
+  mm8013.c registers); SweetBattery uses it first (real SOC/mV/mA/temp/FCC/design/cycles), 0127 scan only as
+  fallback. Boot-arg sweetgauge=0 skips it. No charger driver: "external" = gauge not discharging.
+- **Patch 0127 (battery):** SweetBattery now reads the real PMIC by default (sweetbattery=0 = static 100%).
+  sweet_spmi_find_battery() logs every arbiter-mapped peripheral as `SWEET SPMI: sid:periph=type/subtype` (skips
+  PON 0x08 and GPIOs 0xc0+ which sweet_keys reads unlocked) and picks the slave whose 0x48 is QG type 0x0d;
+  `sweetbatsid=N` overrides. Assumption (unverified): miami charger/QG = PM7250B with PM6150-compatible smb5/QG regs.
+- **Patch 0126 (sandbox extensions) CONFIRMED 19:12: Photos opens.** ops 5/6 of the "Sandbox" policy now issue a token (Apple's
+  shape, written into libsystem's 0x800-byte buffer) and hand out a handle; layouts from the libsystem_sandbox
+  disassembly (issue args: class, type, data, flags, token buf, pid, pidversion; consume: token, len, &handle).
+  Logs the first 32 issues as `SWEET Sandbox: <proc> issued extension #N <class> ...`.
+- **Was hanging (before 16:31):** Settings -> General -> Date & Time (loading thread: mach_msg to a port with unknown inheritor) and
+  Photos (main thread condvar, preload thread spinlock). `tools/sweet-hang.py DSC report.ips` symbolicates bug_type 509
+  watchdog stackshots with `ipsw dyld a2s`; waiting on Jan's symbolicated output (~/hang.txt).
+- Guesses, unverified: fairplayd.H2 also respawns every ~10 s (same pattern as bluetoothd); wifid never loads (needs DT `wlan`);
+  CommCenter not running. SweetMetal2 thread in backboardd wakes ~750/s (wakeups_resource report) - busy poll to fix later.
+
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
 
 **STATE at end of 2026-10-18 (evening):**
