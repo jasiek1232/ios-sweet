@@ -38,7 +38,7 @@
 +#endif
 --- /dev/null
 +++ b/bsd/dev/sweet_gauge.c
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,551 @@
 +/*
 + * miami (Motorola Edge 30 Neo) battery fuel gauge: Mitsumi MM8013C10 at I2C 0x55 on QUPv3 wrapper 1
 + * serial engine 2 (DT i2c@4c88000, "qcom,i2c-geni"; pins gpio19/gpio20 function qup12, pull-up).
@@ -427,24 +427,36 @@
 +	    cfg, io & 1u, (io >> 1) & 1u, (cfg >> 2) & 0xfu, (cfg & (1u << 9)) ? "output" : "input");
 +}
 +
-+/* sweetcharge=1: turn charging on without touching voltage / current limits (the chip's own defaults stay) */
++/*
++ * sweetcharge=1: turn charging on without touching voltage / current limits (the chip's own defaults stay).
++ * sweetcharge=2: also the charge voltage Motorola's DT gives this 4.45 V cell (ti,bq2589x,charge-voltage = 4450):
++ * after a reset the BQ25890 is at 4208 mV (REG06 0x5e), below the battery (4.32-4.40 V), so it flags
++ * BAT_FAULT (over-voltage, REG0C b3 in log104) and will not charge until ~4.1 V. 4448 mV = the 16 mV step at
++ * or below 4450. Charge current (512 mA) and input limit (500 mA) stay as they are.
++ */
 +static void
-+gg_charger_enable(void)
++gg_charger_enable(int level)
 +{
 +	uint8_t pn = 0xff;
 +	if (gg_charger != 1 || gg_read(0x6a, 0x14, &pn, 1) || ((pn >> 3) & 7u) != 3u) {
 +		printf("SWEET CHARGER: not a BQ25890 (REG14 %#x): not writing\n", pn);
 +		return;
 +	}
-+	uint8_t r00, r03, r07;
-+	if (gg_read(0x6a, 0x00, &r00, 1) || gg_read(0x6a, 0x03, &r03, 1) || gg_read(0x6a, 0x07, &r07, 1)) {
++	uint8_t r00, r03, r06, r07;
++	if (gg_read(0x6a, 0x00, &r00, 1) || gg_read(0x6a, 0x03, &r03, 1) || gg_read(0x6a, 0x06, &r06, 1) ||
++	    gg_read(0x6a, 0x07, &r07, 1)) {
 +		return;
 +	}
 +	int e = 0;
++	if (level >= 2) {
++		/* VREG [7:2]: 3840 mV + 16 mV * n; n = 38 -> 4448 mV (keeps BATLOWV / VRECHG bits) */
++		e |= gg_write8(0x6a, 0x06, (uint8_t)((38u << 2) | (r06 & 3u)));
++	}
 +	e |= gg_write8(0x6a, 0x00, (uint8_t)(r00 & ~0x80u));            /* EN_HIZ off */
 +	e |= gg_write8(0x6a, 0x03, (uint8_t)(r03 | 0x40u | 0x10u));      /* WD_RST, CHG_CONFIG on */
 +	e |= gg_write8(0x6a, 0x07, (uint8_t)(r07 & ~0x30u));            /* watchdog off: keep these settings */
-+	printf("SWEET CHARGER: sweetcharge=1: HIZ off, charge enable on, watchdog off (%s)\n", e ? "write failed" : "ok");
++	printf("SWEET CHARGER: sweetcharge=%d: HIZ off, charge enable on, watchdog off%s (%s)\n", level,
++	    level >= 2 ? ", charge voltage 4448 mV" : "", e ? "write failed" : "ok");
 +	gg_charger_dump("after enable");
 +}
 +
@@ -514,8 +526,8 @@
 +	gg_tlmm_en = ml_io_map(GG_TLMM_PA + GG_GPIO_CHG_EN * 0x1000u, 0x1000);
 +	gg_charger_dump("boot");
 +	int charge = 0;
-+	if (PE_parse_boot_argn("sweetcharge", &charge, sizeof(charge)) && charge == 1) {
-+		gg_charger_enable();
++	if (PE_parse_boot_argn("sweetcharge", &charge, sizeof(charge)) && (charge == 1 || charge == 2)) {
++		gg_charger_enable(charge);
 +	}
 +	if (sweet_gauge_read(&s) != 0) {
 +		gg_ready = false;
