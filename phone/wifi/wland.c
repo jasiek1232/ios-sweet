@@ -665,12 +665,10 @@ static int net(unsigned secs)
 			continue;
 		if (wlfw_start()) {
 			printf("net: WLFW bring-up failed\n");
-		} else if (!getenv("WLAND_NO_RADIO")) {
-			delay_ms(100);	/* topaz: only after mission mode; before it a CE access hangs the bus */
-			if (radio_start())
-				printf("net: radio start failed\n");
-			else if (bridge_open() != 0 && conf_ssid[0] && ipnet_init())
-				printf("net: no utun: joining without IP\n");
+		} else {
+			/* miami: radio.c still has SM8150's copy engine (0x18800000), SMMU (0x15000000, SID 0x640) and DMA pool
+			 * (0xE0000000): stop at WLFW mission mode until it is ported */
+			printf("net: WLFW up; radio not ported to miami yet - stopping before the copy engines\n");
 		}
 	}
 	radio_summary();
@@ -745,13 +743,13 @@ int main(int argc, char **argv)
 	}
 	/* miami port in progress: only these commands use miami's (SM6375) addresses so far. Everything else still
 	 * has the Pixel 4's (SM8150) and would write to the wrong hardware, so it refuses to run. */
-	static const char *const ported[] = { "smem", "smp2p", "items", "item", "smp2p-init", "boot", "shutdown" };
+	static const char *const ported[] = { "smem", "smp2p", "items", "item", "smp2p-init", "boot", "shutdown", "net" };
 	int is_ported = 0;
 	for (unsigned i = 0; i < sizeof(ported) / sizeof(ported[0]); i++)
 		if (!strcmp(argv[1], ported[i]))
 			is_ported = 1;
 	if (!is_ported) {
-		fprintf(stderr, "wland %s: not ported to miami (SM6375) yet; ported: smem smp2p items item smp2p-init boot shutdown\n",
+		fprintf(stderr, "wland %s: not ported to miami (SM6375) yet; ported: smem smp2p items item smp2p-init boot shutdown net (no radio)\n",
 			argv[1]);
 		return 2;
 	}

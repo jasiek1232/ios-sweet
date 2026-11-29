@@ -5,6 +5,7 @@
 #define VMID_MSS_MSA	0xf
 #define VMID_WLAN	0x18
 #define VMID_WLAN_CE	0x19
+#define VMID_NAV	0x2b	/* Linux QCOM_SCM_VMID_NAV; miami rmtfs has qcom,vm-nav-path */
 /* Hand [pa, pa+size) from the src VMs to the dst VMs, each read/write. 0 = ok. */
 int hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, int nsrc, const uint32_t *dst, int ndst);
 #endif

@@ -114,6 +114,15 @@
     boot_modem: MPSS region, no RPMh votes (CX = RPM proxy-held), no AOP load_state (no AOSS), creates the SMP2P
     outbound item first. main() refuses every command except smem smp2p items item smp2p-init boot shutdown
     (the rest still has SM8150 addresses). All wifi sources pass clang -Wall -Wextra for iOS 16 (SDK 18.5).
+  - **smp2p-init (observed 21:34):** item 428 allocated at 809e1070 ($SMP v1, pids 0->1, 1 entry), IPCC write OK.
+  - **🎉 MODEM BOOTS ON iOS (observed 2026-11-29 21:36, `wland boot`):** init image (9500 B metadata at 18a8d4000)
+    -> 0/0, mem setup 8b800000+10000000 -> 0/0, 87164406 B of segments, auth and reset -> 0/0 (SMC resumed 11 and
+    176 times, both final 0); smp2p state 6 (ready + handover) after 100 ms; the modem created SMP2P 435
+    (809e51e8) and GLINK fifo 480 (809e11d8). No rail votes needed for this. Phone stayed up.
+  - **Port step 2 (offline):** rmtfs buffer 0x280000 (DT qcom,rmtfs_sharedmem) assigned to HLOS + MSS + NAV
+    (qcom,vm-nav-path; VMID_NAV 0x2b); WLFW MSA = 0x86500000 + 2 MB (icnss fixed region); BDF
+    bdwlan_miami_ipa.bin then bdwlan.bin; `net` allowed but stops after WLFW (radio.c still SM8150). pd-mapper's
+    table is still ios-flame's (instance 180 for root_pd / wlan_pd) - to check against miami's modemuw/modemr.jsn.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

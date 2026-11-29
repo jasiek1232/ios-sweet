@@ -19,7 +19,7 @@
 #include "scm.h"
 
 #define RMTFS_DIR	"/var/local/fw/rmtfs"
-#define BUF_SIZE	0x200000u
+#define BUF_SIZE	0x280000u	/* miami DT qcom,rmtfs_sharedmem reg <0 0x280000> (2.5 MB); ios-flame sm8150: 2 MB */
 #define SECTOR		512
 
 enum { RMTFS_OPEN = 1, RMTFS_CLOSE, RMTFS_RW_IOVEC, RMTFS_ALLOC_BUFF, RMTFS_GET_DEV_ERROR, RMTFS_FORCE_SYNC_IND };
@@ -68,8 +68,9 @@ int rmtfs_init(void)
 		if (!a)
 			return -1;
 		buf_pa = a + 0x1000;
-		static const uint32_t src[] = { VMID_HLOS }, dst[] = { VMID_HLOS, VMID_MSS_MSA };
-		if (hyp_assign(buf_pa, BUF_SIZE, src, 1, dst, 2))
+		/* miami: qcom,vm-nav-path -> also the NAV VM, as downstream msm_sharedmem (sm8150: HLOS + MSS only) */
+		static const uint32_t src[] = { VMID_HLOS }, dst[] = { VMID_HLOS, VMID_MSS_MSA, VMID_NAV };
+		if (hyp_assign(buf_pa, BUF_SIZE, src, 1, dst, 3))
 			return -1;
 		if ((f = fopen(RMTFS_DIR "/.buffer", "w"))) {
 			fprintf(f, "%lld %llx\n", (long long)bt.tv_sec, (unsigned long long)buf_pa);
