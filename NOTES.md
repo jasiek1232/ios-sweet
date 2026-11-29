@@ -132,6 +132,25 @@
     "low pool" 0xa0000000 + 32 MB (miami.h), free low RAM being 0x9b800000 .. 0xaefa1800 (fixed TZ/watchdog/ramoops
     regions 0xaefa1800 .. 0xaf0bf800). miami jsn files match ios-flame's table plus tms/pdr_enabled in root_pd
     (added); both instance 180.
+  - **🎉 WLAN FIRMWARE IN MISSION MODE (net run 2, observed 2026-11-29 ~22:00, wland-net2):** no reset with the
+    rmtfs buffer at a0001000 (hyp_assign a0001000+280000 to 3 VMs -> 0) - consistent with the 32-bit-address
+    explanation. rmtfs: opens fs1/fs2, alloc 2621440, reads modemst1 2+5118, later writes modemst2 0+5120 (the
+    copies on the phone). pd-mapper: tms/pdr_enabled -> 1, kernel/elf_loader -> 1. tftp: modem wrote/read its
+    /readwrite/* files, read wlanmdsp.mbn from "/readonly/firmware/image/" (3886 blocks) after trying
+    /readonly/vendor/firmware_mnt/image and /readonly/vendor/firmware. Many modem QMI services registered (0x2b,
+    0x42, 0x33, 0x15 ...). WLFW (0x45) at 0:b4: MSA region 0 86500000+10000 (secure), region 1 86510000+1f0000,
+    both hyp_assign -> -2 = already assigned (handled); chip 0x150 family 0x4002 board 0 soc 0x400e0000 fw
+    0x332881f5 "WLAN.HL.3.3.2-00501-QCAHLSWMTPLZ-1.48505.7"; BDF bdwlan_miami_ipa.bin 26328 B in 5 segments
+    accepted; mac -> 0, cal report -> 0; FW READY; wlan config sent, mission mode on. Phone stayed up 3 min.
+    No rail votes were made (WCN3990 rails not voted; unknown whether RF works without them).
+  - **Radio port, facts for the next step (miami.dts):** WCSS membase 0x0c800000 (sm8150 0x18800000; ios-flame's CE
+    / shadow offsets are relative to it), apps SMMU qcom,qsmmu-v500 at 0x0c600000 (sm8150 0x15000000), WLAN stream
+    iommus <0x87 0x80 0x1> = SID 0x80 mask 0x1 (sm8150 0x640), CE IRQs SPI 0x166-0x171 (ios-flame polls), DMA pool
+    -> low pool 0xa0400000 (must be < 4 GB). WCN3990 rails are RPM-SMD (no RPMh here): vdd-cx-mx = ldoe2
+    (pmr735a_l2, icnss config 640000 uV), vdd-1.8-xo = ldoa16 (pm6125_l16, 1.62 V), vdd-1.3-rfa = ldoa2
+    (pm6125_l2, 1.17 V), vdd-3.3-ch1 = ldoa21 (pm6125_l21, 3.0-3.3 V), vdd-3.3-ch0 = ldoa23 (pm6125_l23, 3.0-3.3 V),
+    vdd-smps = smpa5 (pm6125_s5). The kernel has sweet_rpm_write(set, type, id, key, value) (0121): a /dev/pmem
+    PMEM_RPM ioctl would let wland vote them (keys swen / uv / ma).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
