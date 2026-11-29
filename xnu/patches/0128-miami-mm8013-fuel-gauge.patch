@@ -38,7 +38,7 @@
 +#endif
 --- /dev/null
 +++ b/bsd/dev/sweet_gauge.c
-@@ -0,0 +1,551 @@
+@@ -0,0 +1,558 @@
 +/*
 + * miami (Motorola Edge 30 Neo) battery fuel gauge: Mitsumi MM8013C10 at I2C 0x55 on QUPv3 wrapper 1
 + * serial engine 2 (DT i2c@4c88000, "qcom,i2c-geni"; pins gpio19/gpio20 function qup12, pull-up).
@@ -437,11 +437,18 @@
 +static void
 +gg_charger_enable(int level)
 +{
++	/*
++	 * REG14 PN [5:3]: 3 = TI BQ25890. miami's part reads 4 (REG14 0x24, log105): a register-compatible second
++	 * source (DT "ti,bq2589x-1"; Motorola's driver covers the family). Its dump matches the BQ25890 map
++	 * (REG06 reset 0x5e = 4208 mV, status / fault bytes consistent), so 3 and 4 are accepted, nothing else.
++	 */
 +	uint8_t pn = 0xff;
-+	if (gg_charger != 1 || gg_read(0x6a, 0x14, &pn, 1) || ((pn >> 3) & 7u) != 3u) {
-+		printf("SWEET CHARGER: not a BQ25890 (REG14 %#x): not writing\n", pn);
++	unsigned id = 0;
++	if (gg_charger != 1 || gg_read(0x6a, 0x14, &pn, 1) || ((id = (pn >> 3) & 7u) != 3u && id != 4u)) {
++		printf("SWEET CHARGER: REG14 %#x (PN %u) is not a BQ25890-compatible part: not writing\n", pn, id);
 +		return;
 +	}
++	printf("SWEET CHARGER: REG14 %#x: PN %u (%s)\n", pn, id, id == 3u ? "TI BQ25890" : "BQ25890-compatible");
 +	uint8_t r00, r03, r06, r07;
 +	if (gg_read(0x6a, 0x00, &r00, 1) || gg_read(0x6a, 0x03, &r03, 1) || gg_read(0x6a, 0x06, &r06, 1) ||
 +	    gg_read(0x6a, 0x07, &r07, 1)) {
