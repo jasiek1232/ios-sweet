@@ -197,7 +197,8 @@ fi
 
 # launchd jobs to turn off (labels; see tools/sweet-launchd.py list). Default: the ones that hang apps here
 # (no modem, Bluetooth, GPS/Wi-Fi or FairPlay hardware). JOBS_OFF= (empty) keeps all of them.
-JOBS_OFF=${JOBS_OFF-com.apple.voicemail.vmd com.apple.bluetoothd com.apple.locationd com.apple.fairplayd.H2}
+# lskdd and nanotimekitcompaniond (no paired watch): launchd relaunched them ~57 and ~7 times a minute (log106).
+JOBS_OFF=${JOBS_OFF-com.apple.voicemail.vmd com.apple.bluetoothd com.apple.locationd com.apple.fairplayd.H2 com.apple.lskdd com.apple.nanotimekitcompaniond}
 export JOBS_OFF
 echo "== launchd job"
 M2V="$mnt/private/var/local/metal2/m2vtest" python3 - "$mnt/System/Library/xpc/launchd.plist" <<'PY'

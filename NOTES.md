@@ -43,7 +43,28 @@
 - **0128 second boot (22:05, log101):** no panic; gauge stopped at its clock check: `mahb=0 sahb=0x8000000a
   s2=0x4220 (rcg cfg 0x1, DFS)`. S_AHB has HW_CTL (bit1) so CLK_OFF at idle is normal; check now ignores
   CLK_OFF when HW_CTL is set. RCG cfg 0x1 = XO/1 (19.2 MHz) as the I2C timing assumes.
-- **Patch 0129 (2026-11-29, thermal + CPU frequency) - built offline, NOT booted yet.** Before it nothing set CPU
+- **0129 BOOTED OK (log106, 2026-11-29 ~15:00, observed):** no panic. TSENS reads 36-42 C (both controllers, ver
+  0x20080000). EPSS works: little boot perf_state 6 (1516 MHz), big perf_state 0 (691 MHz); both "follow". Usable
+  LUT: little 300/691/940/1113/1324/1516/1651/1708 (576 and 1804 flagged core-count 1, skipped as Linux does), big
+  691/1228/1401/1516/1651/1804/1900/2054 (940, 2208 skipped). Charging unaffected, no pauses. Governor at idle:
+  big 691 MHz load 0-8 %, little 691 MHz with the busiest A55 at 35-60 % - a steady load, not idle. Cause
+  candidate (observed counts): launchd respawns `lskdd` ~57 times a minute from ~6 min after boot (1315 execs, each
+  with an xpcproxy) and `nanotimekitcompaniond` ~7 a minute (169); the lskdd loop begins right after healthappd
+  starts. Next: turn both off with sweet-launchd.py and compare the little cluster's load.
+- **log108 (2026-11-29 ~15:45, observed):** with com.apple.lskdd + com.apple.nanotimekitcompaniond off (sweet-launchd.py)
+  the respawns are gone (0 lskdd execs, 14 xpcproxy in total) but the busiest A55 still shows 41-54 % load at
+  691 MHz: the respawn loop was not the load. Kernel drivers checked by reading: USB event thread sleeps 1 ms per
+  loop, touch polls every 4 ms (~100 us of SPI) - neither explains ~45 %. Also found: the touch driver's old
+  g_cpufreq_thread (sweetcpuf, default 1) set both clusters to their turbo rows ~4 s after touch start and ran
+  busy-loop benchmarks, behind the 0129 governor's back.
+- **Patch 0130 (offline, not booted):** `SWEET TOP:` lines once a minute (after the THERMAL summary): the 8 threads
+  that used the most CPU in that minute (osfmk/arm64/sweet_cpuload.c sweet_cpu_top: tasks_threads_lock + global
+  thread list, recount_thread_time_mach deltas per thread id), with process[pid], tid, pthread name and where it
+  stopped (user: saved pc/lr, slid; kernel: saved lr + 3 fp frames, unslid). sweettop=0 off, sweettop=N rows.
+  The old sweetcpuf code now runs only when sweetcpuf is on the command line; the governor rewrites its perf state
+  if anything else changed it. Note: kern/thread_kernel_state.h has an #ifndef guard with no #define and arm/thread.h
+  already includes it - including it again is a redefinition error.
+- **Patch 0129 (2026-11-29, thermal + CPU frequency):** Before it nothing set CPU
   frequencies or read a temperature. New `bsd/dev/sweet_thermal.c` (one kernel thread, 100 ms tick, started from
   SweetBattery::start): TSENS v2 at 0x4411000/0x4413000 (DT tsens26xx; status 0xa0+4n, [11:0] 0.1 C, bit21
   valid); EPSS cpufreq-hw at 0xfd91000 (cpu0-5) / 0xfd92000 (cpu6-7) (Linux epss_soc_data: LUT 0x100/0x200,
