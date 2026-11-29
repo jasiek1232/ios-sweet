@@ -101,6 +101,19 @@
     No AOSS QMP on this SoC (ios-flame's qmp step does not apply).
   - First port diff: smem.h SMEM_BASE 0x80900000, smem.c TCSR_MUTEX 0x340000. New phone/wifi/wlprobe.c (read-only:
     smem_dump/smem_list, SMP2P 435/428, GLINK items 478-480; no alloc, no lock, no MMIO).
+    **wlprobe (observed 21:26):** "$TOC" found, 4 partitions: 0-2 (adsp) at 80a8f000, 0-5 (cdsp) at 80a6f000, 0-1
+    (modem) at 809dd000 size 7c000, global at 80901000. Items 478 + 479 (apps-side GLINK descriptor + tx fifo
+    16 KB) already exist in all three DSP partitions, 480 (remote's fifo) does not; SMP2P 435/428 absent. Reading:
+    the modem has not run; the 478/479 are most likely left by the Android recovery kernel (SMEM survives a warm
+    reboot) - unverified. ios-flame's glink init reuses items and resets the indices.
+  - RAM: XNU allocates only in the high bank (mkadt --highmem: 0x180000000 + 3 GB); driver DMA seen at 0x18xxxxxxx,
+    FB 0x85200000, zap 0x8aa1a000. The low bank above mpss_wlan (0x9b800000-0xbbb00000) is unused on this port:
+    candidate for the WLAN DMA pool that must sit below 4 GB (ios-flame used 0xE0000000).
+  - **wland port step 1 (offline):** phone/wifi/miami.h (IPCC send = 0x208000 + 0x0c, (client 2 << 16) | signal:
+    GLINK 0, SMP2P 2; modem region 0x8b800000 + 256 MB). wland.c kick()/glink.c/link.c doorbells -> IPCC;
+    boot_modem: MPSS region, no RPMh votes (CX = RPM proxy-held), no AOP load_state (no AOSS), creates the SMP2P
+    outbound item first. main() refuses every command except smem smp2p items item smp2p-init boot shutdown
+    (the rest still has SM8150 addresses). All wifi sources pass clang -Wall -Wextra for iOS 16 (SDK 18.5).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include "miami.h"
 #include "glink.h"
 #include "link.h"
 #include "pmem.h"
@@ -209,7 +210,7 @@ static int rx_one(void)
 		break;
 	}
 	case GLINK_CMD_READ_NOTIF:
-		wr32(0x17c0000cull, 1u << 12);
+		ipcc_send(IPCC_CLIENT_MPSS, IPCC_SIG_GLINK);	/* miami; SM8150: APCS 0x17c0000c bit 12 */
 		break;
 	case GLINK_CMD_SIGNALS:
 		LOG("glink: < SIGNALS %#x\n", p2);

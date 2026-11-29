@@ -29,6 +29,7 @@
 #include <sys/time.h>
 #include "pmem.h"
 #include "smem.h"
+#include "miami.h"
 #include "link.h"
 #include "rmtfs.h"
 #include "pdmapper.h"
@@ -172,15 +173,15 @@ static void smp2p_show(const char *what, unsigned item)
 
 /* ---- SMP2P outbound (Linux qcom_smp2p_alloc_outbound_item) and the APCS doorbell ---- */
 
-#define APCS_IPC	0x17c0000cull	/* apss_shared + 12: write BIT(n) */
-#define IPC_MODEM_SMP2P	14
-#define IPC_MODEM_GLINK	12
+/* miami: the modem's SMP2P / GLINK doorbells are IPCC client 2 signals 2 / 0 (miami.h); SM8150: APCS 0x17c0000c bits 14 / 12 */
+#define IPC_MODEM_SMP2P	IPCC_SIG_SMP2P
+#define IPC_MODEM_GLINK	IPCC_SIG_GLINK
 #define SMP2P_OUT	428
 #define SMP2P_IN	435
 
-static void kick(unsigned bit)
+static void kick(unsigned signal)
 {
-	wr32(APCS_IPC, 1u << bit);
+	ipcc_send(IPCC_CLIENT_MPSS, signal);
 }
 
 static void wr_name(uint64_t pa, const char *name)
@@ -355,9 +356,9 @@ static int qmp_send(const char *msg)
 
 /* ---- modem boot: TrustZone PAS (Linux qcom_q6v5_pas + qcom_mdt_loader) ---- */
 
-#define PAS_MODEM	4
-#define MPSS_PA		0x8dc00000ull	/* flame modem_region */
-#define MPSS_SIZE	0x0b400000ull
+#define PAS_MODEM	MIAMI_PAS_MODEM
+#define MPSS_PA		MIAMI_MPSS_PA	/* miami mpss_wlan@8b800000; ios-flame sm8150 modem_region 0x8dc00000 */
+#define MPSS_SIZE	MIAMI_MPSS_SIZE	/* 256 MB; sm8150 0x0b400000 */
 #define FW_DIR		"/var/local/fw/modem"
 #define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
 
@@ -391,20 +392,13 @@ struct phdr { uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align; 
 
 static int boot_modem(void)
 {
-	/* 1. proxy votes as downstream (vdd_cx/vdd_mss >= 385): the top levels */
-	int ncx = levels("cx.lvl", 0), nmss = levels("mss.lvl", 0);
-	uint64_t aux;
-	uint32_t len, top_cx = 0, top_mss = 0;
-	if (!cmddb_aux("cx.lvl", &aux, &len))
-		for (uint32_t i = 0; i < len / 2; i++)
-			if (aux16(aux, i))
-				top_cx = i;
-	if (!cmddb_aux("mss.lvl", &aux, &len))
-		for (uint32_t i = 0; i < len / 2; i++)
-			if (aux16(aux, i))
-				top_mss = i;
-	printf("boot: cx %d levels, mss %d levels: voting cx[%u] mss[%u]\n", ncx, nmss, top_cx, top_mss);
-	if (vote("cx.lvl", top_cx) || vote("mss.lvl", top_mss))
+	/* 1. miami: no votes yet. SM8150 voted cx.lvl / mss.lvl through RPMh here; on SM6375 the modem's only supply is
+	 * vdd_cx = pmr735a_s2_level, an RPM-SMD regulator the bootloader holds as a proxy consumer at level 0x180 (DT
+	 * qcom,proxy-consumer-voltage), and the XO clock runs while the CPUs do. If the modem fails to come up, the
+	 * next thing to add is that vote through the kernel's RPM driver. Our outbound SMP2P item must exist before
+	 * the modem starts (Linux allocates it at probe). */
+	printf("boot: no rail votes (miami: CX held by the bootloader); SMP2P outbound first\n");
+	if (smp2p_create())
 		return -1;
 
 	/* 2. metadata: ELF header + program headers + hash segment */
@@ -490,7 +484,7 @@ static int boot_modem(void)
 	printf("boot: %llu bytes of segments loaded\n", (unsigned long long)total);
 
 	/* 4. tell the AOP (Linux q6v5_prepare: before the Q6 runs), then authenticate and release reset */
-	qmp_send("{class: image, res: load_state, name: modem, val: on}");
+	/* SM8150 sent the AOP "load_state modem on" here (qmp_send); SM6375 has no AOSS QMP */
 	/* a restart keeps the last run's state bits until the modem rewrites them: forget them */
 	uint64_t ve;
 	if (smp2p_in_entry("slave-kernel", &ve) == 0)
@@ -747,6 +741,18 @@ int main(int argc, char **argv)
 {
 	if (argc < 2) {
 		fprintf(stderr, "usage: wland smem | smp2p | vote RES LVL | levels RES | boot\n");
+		return 2;
+	}
+	/* miami port in progress: only these commands use miami's (SM6375) addresses so far. Everything else still
+	 * has the Pixel 4's (SM8150) and would write to the wrong hardware, so it refuses to run. */
+	static const char *const ported[] = { "smem", "smp2p", "items", "item", "smp2p-init", "boot", "shutdown" };
+	int is_ported = 0;
+	for (unsigned i = 0; i < sizeof(ported) / sizeof(ported[0]); i++)
+		if (!strcmp(argv[1], ported[i]))
+			is_ported = 1;
+	if (!is_ported) {
+		fprintf(stderr, "wland %s: not ported to miami (SM6375) yet; ported: smem smp2p items item smp2p-init boot shutdown\n",
+			argv[1]);
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IONBF, 0);	/* a stalled bus access must not swallow the output */
