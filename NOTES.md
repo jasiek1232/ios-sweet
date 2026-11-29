@@ -159,6 +159,16 @@
     `wland smmu-show` = smmu_wlan_identity with smmu_dry (reads only). Allowed now: smem smp2p items item
     smp2p-init boot shutdown net wlan-power smmu smmu-show up. Our miami USB driver never programs the apps SMMU,
     so whether HLOS may write SMR/S2CR here (hypervisor at 0x80000000) is unknown - hence smmu-show first.
+  - **Radio step booted (miami-boot-wifi2.img, log119/120, 2026-11-29 ~22:50, observed):** `wland wlan-power`: all
+    12 RPM votes (6 rails x sets 0/1) return 0/0 (uv rc / swen rc). `wland smmu-show` STALLS: no output at all
+    (stdout unbuffered, so the very first read of 0x0c600020/24/00 never returned), wland stays in state R after
+    Ctrl-C, no kernel message, rest of the phone fine (SMP); /dev/pmem's global mutex stays held, so every later
+    pmem user would block -> reboot. Guess (unconfirmed): the hypervisor / an XPU owns the apps SMMU register space
+    (DT: qcom,qsmmu-v500, qcom,skip-init, bus vote bimc 0 -> system_noc 0x240 active-only; system NOC is clocked,
+    USB works through it). Do NOT run `wland smmu` / `smmu-show` / plain `up` again. New: `WLAND_NO_SMMU=1 wland
+    net N` marks the stream done without touching the SMMU (copy engines get physical addresses; only works if SID
+    0x80 bypasses; else the SMMU blocks the DMA and HTC times out). Next test: `wland boot`, then
+    `WLAND_NO_SMMU=1 wland net 180`.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

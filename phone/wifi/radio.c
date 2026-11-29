@@ -87,6 +87,19 @@ static int sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
 	return ((id ^ sid) & ~(m | mask) & 0x7fff) == 0;
 }
 
+/*
+ * miami: reading the apps SMMU (0x0c600000) from iOS stalls the CPU for good (wl-smmu-show, log119: wland stuck in
+ * state R inside its first SMMU read, no kernel message; the hypervisor or an access control most likely owns it).
+ * WLAND_NO_SMMU=1 skips it: the copy engines get physical addresses, which only works if the WLAN stream (SID 0x80)
+ * bypasses the SMMU. If it does not, the SMMU blocks the DMA (nothing is written to the wrong memory) and the
+ * firmware's HTC handshake times out.
+ */
+void smmu_assume_bypass(void)
+{
+	smmu_done = 1;
+	LOG("smmu: not touched (WLAND_NO_SMMU): DMA at physical addresses, assuming SID %#x bypasses the SMMU", WLAN_SID);
+}
+
 int smmu_wlan_identity(void)
 {
 	uint64_t s = SMMU_PA;

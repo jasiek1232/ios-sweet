@@ -654,6 +654,8 @@ static int net(unsigned secs)
 	if (getenv("WLAND_VERBOSE"))
 		verbose_link = atoi(getenv("WLAND_VERBOSE"));
 	link_idle = net_idle;
+	if (getenv("WLAND_NO_SMMU"))
+		smmu_assume_bypass();	/* miami: an SMMU register read stalls the CPU (log119) */
 	signal(SIGUSR1, on_usr1);
 	signal(SIGCHLD, SIG_IGN);	/* netsvc children (ipnet.c) reap themselves */
 	if (link_up(net_cb, 5000))
@@ -691,7 +693,9 @@ static int net(unsigned secs)
 /* everything `up` does, from a fresh boot */
 static int up(unsigned secs)
 {
-	if (smmu_wlan_identity())
+	if (getenv("WLAND_NO_SMMU"))
+		printf("up: WLAN SMMU not touched (WLAND_NO_SMMU)\n");
+	else if (smmu_wlan_identity())
 		printf("up: no WLAN SMMU stream: the radio will not start\n");
 	if (wlan_power() || smp2p_create() || boot_modem())
 		return 1;
