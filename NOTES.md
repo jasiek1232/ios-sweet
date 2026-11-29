@@ -85,6 +85,11 @@
   - **0131** (offline, not booted): /dev/pmem from ios-flame 0094 (sweet_pmem.c unchanged: pread/pwrite by
     physical address, PMEM_ALLOC contiguous memory, PMEM_SMC for TZ calls; root 0600; sweetpmem=0 off). Their 0094
     also touched sweet_files.c (not in this tree) and a sweet_ufs.c line we do not have, so 0131 is our own diff.
+    **Booted (log115, observed):** `SWEET PMEM: /dev/pmem ready (major 19)`, node crw------- root wheel 19,0.
+    The phone's toybox has no dd, so nothing could read it from the shell yet.
+  - phone/wifi = ios-flame's phone/wifi imported unchanged (commit "import ios-flame phone/wifi"), so the port is
+    a diff on top; not built. New phone/wifi/pmemtool.c (`pmem r ADDR [N]`, `pmem w ADDR V`, `pmem list`) built by
+    the new workflow wifi.yml (artifact wifi-userland: bin/pmem; scp to /private/var/local/bin/pmem).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

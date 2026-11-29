@@ -1,0 +1,57 @@
+name: wifi
+
+# Phone-side programs for the Wi-Fi bring-up (branch wifi), iOS 16 arm64, ad-hoc signed like ssh.yml's.
+#   pmem   read / write physical memory through /dev/pmem (kernel patch 0131): `pmem r ADDR [N]`, `pmem w ADDR V`
+# phone/wifi also holds ios-flame's wland (Pixel 4 / SM8150), imported unchanged: it is NOT built here until its
+# hardware addresses are ported to miami (SM6375) - run on this phone as it is, it would touch the wrong registers.
+# Output: artifact "wifi-userland" (wifi-userland.tar.gz): bin/pmem. Install by hand over SSH:
+#   scp -O bin/pmem root@192.168.7.2:/private/var/local/bin/pmem
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "runner label: macos-15 (GitHub arm64), macos-15-intel, or self-hosted (your own Mac or macOS VM)"
+        default: macos-15
+
+concurrency:
+  group: wifi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CLANG=$(xcrun --sdk iphoneos -f clang)
+          printf '#!/bin/sh\nexec "%s" -arch arm64 -isysroot "%s" -miphoneos-version-min=16.0 "$@"\n' "$CLANG" "$SDK" > "$RUNNER_TEMP/ios-cc"
+          chmod +x "$RUNNER_TEMP/ios-cc"
+          echo "IOS_CC=$RUNNER_TEMP/ios-cc" >> "$GITHUB_ENV"
+
+      - name: pmem
+        run: |
+          mkdir -p out/bin
+          "$IOS_CC" -O2 -Wall -Wextra -Werror -Wno-unused-parameter -o out/bin/pmem phone/wifi/pmemtool.c phone/wifi/pmem.c
+
+      - name: Sign and package
+        run: |
+          cd out
+          # weak imports = functions newer than iOS 16: NULL on the phone, a crash at pc 0 (see ssh.yml)
+          bad=0
+          for f in bin/*; do
+            w=$(nm -m "$f" | grep "weak external" | grep -v "____chkstk_darwin" || true)
+            if [ -n "$w" ]; then echo "::error::$f weak-imports (missing on iOS 16): $w"; bad=1; fi
+          done
+          [ $bad = 0 ]
+          for f in bin/*; do codesign -f -s - "$f"; done
+          ls -la bin
+          tar -czf ../wifi-userland.tar.gz .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wifi-userland
+          path: wifi-userland.tar.gz
