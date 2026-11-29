@@ -29,4 +29,19 @@ static inline void ipcc_send(unsigned client, unsigned signal)
 #define MIAMI_MPSS_PA		0x8b800000ull
 #define MIAMI_MPSS_SIZE		0x10000000ull
 
+/*
+ * Low pool: RAM below 4 GB for buffers a remote processor reads by address. The modem's rmtfs requests carry 32-bit
+ * addresses (log117: the phone reset silently right after rmtfs handed out a buffer at 0x1895d5000; most likely the
+ * modem used 0x895d5000, inside the CDSP carve-out, and the memory protection reset the SoC - not yet confirmed),
+ * and on this port XNU and /dev/pmem PMEM_ALLOC only have the bank above 4 GB (mkadt --highmem). Free low RAM:
+ * 0x9b800000 (end of mpss_wlan) .. 0xaefa1800 (mmi_annotate / tzlog / wdog ctx / ramoops below 0xaf100000); the
+ * dynamic Android pools (secure_display, qseecom, ...) only exist when Linux places them. /dev/pmem maps it as
+ * device memory, so no cache maintenance is needed.
+ *   0xa0000000 + 4K guard, rmtfs 2.5 MB, 4K guard   (rmtfs.c)
+ *   0xa0400000 ..                                   free (WLAN rings / buffers, later)
+ */
+#define MIAMI_LOWPOOL_PA	0xa0000000ull
+#define MIAMI_LOWPOOL_SIZE	0x02000000ull
+#define MIAMI_RMTFS_PA		(MIAMI_LOWPOOL_PA + 0x1000ull)
+
 #endif

@@ -123,6 +123,15 @@
     (qcom,vm-nav-path; VMID_NAV 0x2b); WLFW MSA = 0x86500000 + 2 MB (icnss fixed region); BDF
     bdwlan_miami_ipa.bin then bdwlan.bin; `net` allowed but stops after WLFW (radio.c still SM8150). pd-mapper's
     table is still ios-flame's (instance 180 for root_pd / wlan_pd) - to check against miami's modemuw/modemr.jsn.
+  - **net run 1 (log117 / wland-net1, observed 21:4x):** boot again 0/0 + ready; GLINK VERSION/OPEN (glink_ssr,
+    IPCRTR, SSM_RTR_MODEM_APPS), QRTR up; modem servers 0x42 inst 0xb401 and 0x2b inst 0x1202; rmtfs hyp_assign
+    1895d5000+280000 to 3 VMs -> 0; modem opened modem_fs1/fs2, alloc 2621440, read sectors 1+1 of modemst1 and
+    modemst2; pd-mapper answered "tms/pdr_enabled" and "tms/pddump_disabled" with 0 domains. Then a silent reset
+    (no panic in the log, last line the rmtfs alloc). Guess (unverified): the modem's iovec addresses are 32-bit, so
+    0x1895d5000 became 0x895d5000 = CDSP carve-out -> XPU violation. Fix: rmtfs buffer fixed at 0xa0001000 in a
+    "low pool" 0xa0000000 + 32 MB (miami.h), free low RAM being 0x9b800000 .. 0xaefa1800 (fixed TZ/watchdog/ramoops
+    regions 0xaefa1800 .. 0xaf0bf800). miami jsn files match ios-flame's table plus tms/pdr_enabled in root_pd
+    (added); both instance 180.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

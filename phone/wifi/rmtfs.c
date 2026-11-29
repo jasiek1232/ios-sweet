@@ -17,6 +17,7 @@
 #include "qmi.h"
 #include "rmtfs.h"
 #include "scm.h"
+#include "miami.h"
 
 #define RMTFS_DIR	"/var/local/fw/rmtfs"
 #define BUF_SIZE	0x280000u	/* miami DT qcom,rmtfs_sharedmem reg <0 0x280000> (2.5 MB); ios-flame sm8150: 2 MB */
@@ -64,10 +65,9 @@ int rmtfs_init(void)
 		buf_pa = fpa;
 		printf("rmtfs: buffer %llx from this boot's first run\n", (unsigned long long)buf_pa);
 	} else {
-		uint64_t a = pm_alloc(BUF_SIZE + 0x2000, 0x1000);
-		if (!a)
-			return -1;
-		buf_pa = a + 0x1000;
+		/* miami: a fixed buffer below 4 GB (miami.h low pool): the modem's iovecs carry 32-bit addresses, and
+		 * pm_alloc only returns memory above 4 GB here (ios-flame: pm_alloc(BUF_SIZE + 0x2000) + 0x1000) */
+		buf_pa = MIAMI_RMTFS_PA;
 		/* miami: qcom,vm-nav-path -> also the NAV VM, as downstream msm_sharedmem (sm8150: HLOS + MSS only) */
 		static const uint32_t src[] = { VMID_HLOS }, dst[] = { VMID_HLOS, VMID_MSS_MSA, VMID_NAV };
 		if (hyp_assign(buf_pa, BUF_SIZE, src, 1, dst, 3))
