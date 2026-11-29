@@ -67,6 +67,24 @@
   libsystem_kernel addresses (syscall return). Guess (unverified): mediaserverd retries a Mach lookup of a service
   we turned off (bluetoothd / locationd) in a tight loop, and launchd answers each one. Next: spindump of
   mediaserverd + its os_log (sweet-oslog.sh).
+- **WIFI (branch `wifi`, started 2026-11-29 ~19:40).** Plan: port ios-flame's userland Wi-Fi (phone/wifi: wland =
+  modem boot over TZ PAS, GLINK/QRTR to the modem, rmtfs/pd-mapper/tftp services, WLFW QMI, ath10k-snoc copy
+  engines + HTC/WMI/HTT, WPA2) and its kernel en0/Apple80211 side (ios-flame 0123). Same chip and design as the
+  Pixel 4 (WCN3990 on icnss, firmware on the modem DSP) - observed in miami.dts: `qcom,icnss@C800000` (membase
+  0x0c800000 size 0x800000, 12 SPI interrupts 0x166-0x171, iommus <0x87 0x80 0x1> = SID 0x80, MSA fixed region
+  0x86500000 2 MB), `bt_wcn3990`, `qcom,mss@06000000` pas-id 4, reserved mpss_wlan 0x8b800000 (256 MB), IPCC at
+  0x208000 (not APCS IPC), RPM (not RPMh/AOSS). ios-flame hard-codes SM8150: WCSS 0x18800000, APCS IPC 0x17c0000c,
+  SMMU 0x15000000 SID 0x640, MPSS 0x8dc00000, MSA 0x8bc00000, QMP 0x0c300000, TCSR mutex 0x1f40000, DMA pool
+  0xE0000000 - all to be redone for SM6375.
+  - Firmware (observed, modem_b = active slot `_b`): image/ has wlanmdsp.mbn, modem.mdt (+ .bNN), modemuw.jsn,
+    modemr.jsn, bdwlan.bin and `bdwlan_miami_ipa.bin` (board file named for this phone), many bdwlan.bXX for
+    other boards. Jan keeps them in ~/fw/wifi on the VM (never in git).
+  - Backups (observed, 2026-11-29): ~/fw/backup on Jan's VM, sha256-checked against the phone: modem_a/b, fsg_a/b,
+    bluetooth_a/b, dsp_a/b, modemst1, modemst2, fsc, persist, prodpersist (+ SHA256SUMS). rmtfs must serve COPIES
+    of modemst1/2/fsg/fsc, never the partitions.
+  - **0131** (offline, not booted): /dev/pmem from ios-flame 0094 (sweet_pmem.c unchanged: pread/pwrite by
+    physical address, PMEM_ALLOC contiguous memory, PMEM_SMC for TZ calls; root 0600; sweetpmem=0 off). Their 0094
+    also touched sweet_files.c (not in this tree) and a sweet_ufs.c line we do not have, so 0131 is our own diff.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
