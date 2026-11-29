@@ -128,24 +128,33 @@ static int qmp_send(const char *msg);
 
 static int wlan_power(void)
 {
-	static const struct { const char *res; uint32_t mv; } ldo[] = {
-		{ "ldoa1", 752 }, { "ldoa7", 1800 }, { "ldoc2", 1304 }, { "ldoc11", 3104 },
+	/*
+	 * miami (SM6375): the WCN3990 supplies are RPM-SMD regulators (DT icnss vdd-*-supply), voted like Linux
+	 * rpm-smd-regulator: "uv" (microvolts) then "swen" = 1, in the active and the sleep set. Voltages: icnss
+	 * qcom,vdd-cx-mx-config / qcom,vdd-3.3-ch*-config minimums, the rest from the same rails' Bluetooth
+	 * configs (bt_wcn3990 qcom,bt-vdd-*-config) and icnss's WCN3990 defaults. No reference-clock vote: neither
+	 * node names one here (the WCN3990's XO is presumably pin-requested). ios-flame (SM8150) voted RPMh VRMs
+	 * ldoa1/7, ldoc2/11 + rfclka2 and an AOSS qdss clock instead.
+	 */
+	static const struct { const char *name, type[5]; uint32_t id, uv; } rail[] = {
+		{ "vdd-cx-mx (pmr735a_l2)", "ldoe", 2, 640000 },
+		{ "vdd-1.8-xo (pm6125_l16)", "ldoa", 16, 1800000 },
+		{ "vdd-1.3-rfa (pm6125_l2)", "ldoa", 2, 1304000 },
+		{ "vdd-3.3-ch0 (pm6125_l23)", "ldoa", 23, 3000000 },
+		{ "vdd-3.3-ch1 (pm6125_l21)", "ldoa", 21, 3000000 },
+		{ "vdd-smps (pm6125_s5)", "smpa", 5, 984000 },
 	};
-	for (unsigned i = 0; i < sizeof(ldo) / sizeof(ldo[0]); i++) {
-		uint32_t off[3] = { 0, 8, 4 }, val[3] = { ldo[i].mv, 7, 1 };
-		int rc = pm_rpmh(ldo[i].res, 3, off, val);
-		printf("wlan power: %s %u mV on -> %d\n", ldo[i].res, ldo[i].mv, rc);
-		if (rc)
-			return -1;
+	for (unsigned i = 0; i < sizeof(rail) / sizeof(rail[0]); i++) {
+		for (uint32_t set = 0; set < 2; set++) {
+			int rv = pm_rpm(set, rail[i].type, rail[i].id, "uv\0", rail[i].uv);
+			int re = pm_rpm(set, rail[i].type, rail[i].id, "swen", 1);
+			printf("wlan power: %s %s%u %u uV on (set %u) -> %d/%d\n", rail[i].name, rail[i].type, rail[i].id,
+			       rail[i].uv, set, rv, re);
+			if (rv || re)
+				return -1;
+		}
 	}
-	/* the WCN399x reference clock (mainline: clocks = <&rpmhcc RPMH_RF_CLK2>, "cxo_ref_clk_pin"): VRM enable */
-	uint32_t off[1] = { 4 }, val[1] = { 1 };
-	int rc = pm_rpmh("rfclka2", 1, off, val);
-	printf("wlan power: rfclka2 on -> %d\n", rc);
-	if (rc)
-		return -1;
-	/* mainline sm8150 wifi: clocks "cxo_ref_clk_pin", "qdss" = <&aoss_qmp>: the QDSS clock is an AOSS message */
-	return qmp_send("{class: clock, res: qdss, val: 1}") ? -1 : 0;
+	return 0;
 }
 
 /* SMP2P item: magic "$SMP", version/features, local/remote pid, total/valid entries, flags, entries[16+4] */
@@ -665,10 +674,13 @@ static int net(unsigned secs)
 			continue;
 		if (wlfw_start()) {
 			printf("net: WLFW bring-up failed\n");
-		} else {
-			/* miami: radio.c still has SM8150's copy engine (0x18800000), SMMU (0x15000000, SID 0x640) and DMA pool
-			 * (0xE0000000): stop at WLFW mission mode until it is ported */
-			printf("net: WLFW up; radio not ported to miami yet - stopping before the copy engines\n");
+		} else if (!getenv("WLAND_NO_RADIO")) {
+			/* miami: radio.c now on miami's WCSS 0x0c800000, apps SMMU 0x0c600000 SID 0x80, low DMA pool */
+			delay_ms(100);	/* topaz: only after mission mode; before it a CE access hangs the bus */
+			if (radio_start())
+				printf("net: radio start failed\n");
+			else if (bridge_open() != 0 && conf_ssid[0] && ipnet_init())
+				printf("net: no utun: joining without IP\n");
 		}
 	}
 	radio_summary();
@@ -743,13 +755,13 @@ int main(int argc, char **argv)
 	}
 	/* miami port in progress: only these commands use miami's (SM6375) addresses so far. Everything else still
 	 * has the Pixel 4's (SM8150) and would write to the wrong hardware, so it refuses to run. */
-	static const char *const ported[] = { "smem", "smp2p", "items", "item", "smp2p-init", "boot", "shutdown", "net" };
+	static const char *const ported[] = { "smem", "smp2p", "items", "item", "smp2p-init", "boot", "shutdown", "net", "wlan-power", "smmu", "smmu-show", "up" };
 	int is_ported = 0;
 	for (unsigned i = 0; i < sizeof(ported) / sizeof(ported[0]); i++)
 		if (!strcmp(argv[1], ported[i]))
 			is_ported = 1;
 	if (!is_ported) {
-		fprintf(stderr, "wland %s: not ported to miami (SM6375) yet; ported: smem smp2p items item smp2p-init boot shutdown net (no radio)\n",
+		fprintf(stderr, "wland %s: not ported to miami (SM6375) yet; ported: smem smp2p items item smp2p-init boot shutdown net wlan-power smmu smmu-show up\n",
 			argv[1]);
 		return 2;
 	}
@@ -806,6 +818,9 @@ int main(int argc, char **argv)
 	} else if (!strcmp(c, "up")) {
 		/* everything from a fresh phone boot: SMP2P, the modem, GLINK + QRTR; the WLAN SMMU stream first */
 		return up(argc > 2 ? (unsigned)atoi(argv[2]) : 20);
+	} else if (!strcmp(c, "smmu-show")) {
+		smmu_dry = 1;		/* miami: report only */
+		return smmu_wlan_identity() ? 1 : 0;
 	} else if (!strcmp(c, "smmu")) {
 		return smmu_wlan_identity() ? 1 : 0;
 	} else if (!strcmp(c, "cmddb")) {

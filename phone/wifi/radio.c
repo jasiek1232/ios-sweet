@@ -4,8 +4,9 @@
  *  - apps SMMU: the WLAN stream 0x640 (mask 1) gets a context bank with translation off, the way
  *    ABL's own streams and our USB stream run (sweet_usb.c ud_smmu_setup): the WLAN DMA then uses
  *    physical addresses. Must be in place before the WLAN firmware touches host memory.
- *  - copy engines at 0x18800000 + 0x240000, polled (no interrupts); rings and buffers in RAM below
- *    4 GB that XNU does not manage (0xE0000000: /dev/pmem maps it as device memory, so no cache
+ *  - copy engines at WCSS + 0x240000 (miami 0x0c800000, ios-flame sm8150 0x18800000), polled (no interrupts);
+ *    rings and buffers in RAM below 4 GB that XNU does not manage (miami: low pool 0xa0400000, miami.h;
+ *    sm8150 0xE0000000: /dev/pmem maps it as device memory, so no cache
  *    maintenance is needed; WMI host memory chunks only take 32-bit addresses).
  *  - HTC: READY on ep0, connect HTT_DATA and WMI_CONTROL, SETUP_COMPLETE_EX.
  *  - WMI (TLV): SERVICE_READY -> INIT -> READY; HTT version, frag bank, rx ring, aggr (without the
@@ -20,6 +21,7 @@
 #include <CommonCrypto/CommonHMAC.h>
 #include <CommonCrypto/CommonKeyDerivation.h>
 #include <CommonCrypto/CommonSymmetricKeywrap.h>
+#include "miami.h"
 #include "pmem.h"
 #include "link.h"
 #include "radio.h"
@@ -31,7 +33,8 @@ const uint8_t radio_mac[6] = { 0x02, 0x50, 0x49, 0x58, 0x45, 0x4c };	/* what WLF
 
 /* ---------------------------------------------------------------- host memory */
 
-#define POOL_PA		0xE0000000ull
+/* miami: in the low pool below 4 GB (miami.h), after the rmtfs buffer; ios-flame sm8150: 0xE0000000 */
+#define POOL_PA		(MIAMI_LOWPOOL_PA + 0x400000ull)
 #define POOL_SIZE	0x01000000ull
 static uint64_t pool_next = POOL_PA;
 
@@ -67,15 +70,16 @@ static void mem_wr(uint64_t pa, const void *buf, uint32_t len)
 
 /* ---------------------------------------------------------------- apps SMMU */
 
-#define SMMU_PA		0x15000000ull
+#define SMMU_PA		0x0c600000ull	/* miami DT apps-smmu@0c600000 (qcom,qsmmu-v500); sm8150 0x15000000 */
 #define SMMU_SIZE	0x00100000u
-#define WLAN_SID	0x640
+#define WLAN_SID	0x80		/* miami DT icnss iommus = <&apps_smmu 0x80 0x1>; sm8150 0x640 */
 #define WLAN_SID_MASK	0x1
 #define CB_CBAR		0x0001f000u	/* S1 translation, S2 bypass, as ABL's banks */
 #define CB_CBA2R	0x00000001u	/* AArch64 */
 #define CB_SCTLR	0x000000e0u	/* CFCFG | CFIE | CFRE, M = 0: no translation */
 
 static int smmu_done;
+int smmu_dry;		/* miami: 1 = only report (wland smmu-show), write nothing */
 
 static int sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
 {
@@ -112,6 +116,10 @@ int smmu_wlan_identity(void)
 			return smmu_done ? 0 : -1;
 		}
 	}
+	if (smmu_dry) {
+		printf("smmu: no SMR matches WLAN %#x/%#x yet; first free SMR %d (dry run: nothing written)\n", WLAN_SID,
+		       WLAN_SID_MASK, slot);
+	}
 	/* lowest free bank that nothing points at and nobody set up (the top ones may be secure) */
 	for (uint32_t c = 0; c < ncb && c < 256; c++) {
 		uint64_t cbp = s + (uint64_t)npage * psize + (uint64_t)c * psize;
@@ -125,6 +133,10 @@ int smmu_wlan_identity(void)
 		return -1;
 	}
 	uint64_t gr1 = s + psize, cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+	if (smmu_dry) {
+		printf("smmu: would use CB%d (SCTLR %08x CBAR %08x) via SMR%d\n", cb, rd32(cbp), rd32(gr1 + 4 * cb), slot);
+		return 0;
+	}
 	wr32(cbp + 0x58, 0xffffffff);			/* FSR: clear */
 	wr32(cbp + 0x20, 0);				/* TTBR0 */
 	wr32(cbp + 0x24, 0);
@@ -150,7 +162,7 @@ int smmu_wlan_identity(void)
 
 /* ---------------------------------------------------------------- copy engines */
 
-#define WLAN_PA		0x18800000ull
+#define WLAN_PA		0x0c800000ull	/* miami DT icnss membase 0x0c800000; sm8150 0x18800000 */
 #define CE_PA		(WLAN_PA + 0x240000)
 #define SHADOW_PA	(WLAN_PA + 0x32000)
 #define CE_COUNT	12

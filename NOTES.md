@@ -151,6 +151,14 @@
     (pm6125_l2, 1.17 V), vdd-3.3-ch1 = ldoa21 (pm6125_l21, 3.0-3.3 V), vdd-3.3-ch0 = ldoa23 (pm6125_l23, 3.0-3.3 V),
     vdd-smps = smpa5 (pm6125_s5). The kernel has sweet_rpm_write(set, type, id, key, value) (0121): a /dev/pmem
     PMEM_RPM ioctl would let wland vote them (keys swen / uv / ma).
+  - **Radio port step (offline, not booted):** kernel **0132** = /dev/pmem PMEM_RPM ioctl (_IOWR 'P' 6: set, type,
+    id, key, value -> rc) -> sweet_rpm_write, logged as `SWEET PMEM: rpm ldoa16 uv = ...`. wland: pm_rpm();
+    wlan_power() = for each rail "uv" then "swen" 1 in sets 0 and 1: ldoe2 640000, ldoa16 1800000, ldoa2 1304000,
+    ldoa23 3000000, ldoa21 3000000, smpa5 984000 (no RF clock vote: no clock named in icnss / bt_wcn3990).
+    radio.c: WLAN_PA 0x0c800000, SMMU 0x0c600000, SID 0x80, DMA pool 0xa0400000 + 16 MB (low pool). New
+    `wland smmu-show` = smmu_wlan_identity with smmu_dry (reads only). Allowed now: smem smp2p items item
+    smp2p-init boot shutdown net wlan-power smmu smmu-show up. Our miami USB driver never programs the apps SMMU,
+    so whether HLOS may write SMR/S2CR here (hypervisor at 0x80000000) is unknown - hence smmu-show first.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

@@ -4,7 +4,7 @@
 #include "ath.h"
 #include "pmem.h"
 
-#define WCSS		0x18800000ull
+#define WCSS		0x0c800000ull	/* miami (not built; radio.c is): sm8150 0x18800000 */
 #define CE_BASE(i)	(WCSS + 0x240000 + 0x1000ull * (i))
 #define CE_RRI_LO	(WCSS + 0x24c004)
 #define CE_RRI_HI	(WCSS + 0x24c008)
