@@ -51,6 +51,14 @@
   (servreg notifier, inst 0x4a01), 0x1004, 0x2b, 0xf x3, 0x190, 0x33 x2, 0x18. apr_audio_svc "NOT open": the
   ADSP's OPEN came before adspd named the aux channel and was dropped. Fix: link.c remembers every remote OPEN
   (name, rcid); link_aux_open() picks it up. Re-run after a phone reboot (the ADSP stays up, its GLINK state too).
+- **🎉🎉 APR WORKS (adspd run 3, 2026-11-30 22:56, observed; phone stayed up):** apr_audio_svc open (rcid 5);
+  AVCS_CMD_ADSP_EVENT_GET_STATE answered every time with 0x1290D. The answers carry 32-byte headers (3 extra words:
+  0x04NNNN02 sequence + a 19.2 MHz timestamp), so adspd misread the payload: the real state word is **1 = ready**
+  from the first answer (payload `04000102 088030ba 00000000 00000001`). AVCS_GET_VERSIONS (0x12906): build 0,
+  9 services: core 3 v0x40002, **AFE 4 v0x260000, ASM 7 v0x70002, ADM 8 v0x70000**, MVM 9, CVS 0xa, CVP 0xb (v0x10000),
+  USM 0xc, LSM 0xd -> upstream Linux service ids are right. adspd now takes the header length from hdr_field.
+  Step 2 done. Next (step 3, speaker tone): LPASS core HW vote + LPI pins for secondary MI2S, AW882xx over I2C (SE
+  0x4c90000), AFE port 0x1002 config/start, ASM stream + ADM COPP + routing, shared memory map (apps SMMU SID 0xa1).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

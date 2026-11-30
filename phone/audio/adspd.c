@@ -389,11 +389,18 @@ static void apr_rx(const uint8_t *d, uint32_t n)
 		return;
 	}
 	memcpy(&h, d, sizeof(h));
-	const uint32_t *p = (const uint32_t *)(d + sizeof(h));
-	uint32_t np = (n - (uint32_t)sizeof(h)) / 4;
-	printf("[%6llu] apr: < svc %u dom %u port %u -> svc %u port %u, token %u, opcode %#x, %u payload words:",
-	       (unsigned long long)link_ms(), h.src_svc, h.src_domain, h.src_port, h.dest_svc, h.dest_port, h.token,
-	       h.opcode, np);
+	/*
+	 * The header length is in hdr_field (bits 7:4, words): the ADSP answers with 32-byte headers (run 3,
+	 * 2026-11-30: 3 extra words - a sequence word 0x04NNNN02 and a 19.2 MHz timestamp - before the payload).
+	 */
+	uint32_t hlen = ((h.hdr_field >> 4) & 0xf) * 4u;
+	if (hlen < sizeof(h) || hlen > n)
+		hlen = sizeof(h);
+	const uint32_t *p = (const uint32_t *)(d + hlen);
+	uint32_t np = (n - hlen) / 4;
+	printf("[%6llu] apr: < hdr %#x (%u bytes) svc %u dom %u port %u -> svc %u port %u, token %u, opcode %#x, %u payload words:",
+	       (unsigned long long)link_ms(), h.hdr_field, hlen, h.src_svc, h.src_domain, h.src_port, h.dest_svc,
+	       h.dest_port, h.token, h.opcode, np);
 	for (uint32_t i = 0; i < np && i < 8; i++)
 		printf(" %08x", p[i]);
 	printf("\n");
@@ -403,10 +410,11 @@ static void apr_rx(const uint8_t *d, uint32_t n)
 		printf("apr:   result for opcode %#x: status %#x\n", p[0], p[1]);
 		if (p[0] == AVCS_CMD_ADSP_EVENT_GET_STATE)
 			core_state = -2;	/* answered, but not with a state */
-	} else if (h.opcode == AVCS_GET_VERSIONS_RSP && np >= 1) {
-		printf("apr:   ADSP services (%u):", p[0]);
-		for (uint32_t i = 0; i < p[0] && 1 + 2 * i + 1 < np; i++)
-			printf(" %#x:v%u", p[1 + 2 * i], p[2 + 2 * i]);
+	} else if (h.opcode == AVCS_GET_VERSIONS_RSP && np >= 2) {
+		/* build id, number of services, then { service id, version } */
+		printf("apr:   ADSP build %#x, %u services:", p[0], p[1]);
+		for (uint32_t i = 0; i < p[1] && 2 + 2 * i + 1 < np; i++)
+			printf(" %#x:v%#x", p[2 + 2 * i], p[3 + 2 * i]);
 		printf("\n");
 		got_versions = 1;
 	}
