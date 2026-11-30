@@ -7,6 +7,7 @@ name: wifi
 #            run (smem smp2p items item smp2p-init boot shutdown); the rest refuse, as they still have SM8150 addresses.
 #   netsvc   publishes an interface + lease to configd (default route, DNS); wland runs it for the WLAN utun
 #   nettest  DNS, TCP, then HTTPS, to check the connection end to end
+#   runmigrator  one DataMigration plugin by hand (not Wi-Fi: tools/sweet-stock-apps.sh uses it for the stock apps)
 # Output: artifact "wifi-userland" (wifi-userland.tar.gz): bin/pmem, bin/wlprobe, bin/wland, bin/netsvc, bin/nettest. Install by hand over SSH:
 #   scp -O bin/* root@192.168.7.2:/private/var/local/bin/
 
@@ -56,6 +57,10 @@ jobs:
           "$IOS_CC" -O2 -fobjc-arc -o ../../out/bin/netsvc netsvc.m -framework Foundation -framework SystemConfiguration
           "$IOS_CC" -O2 -fobjc-arc -o ../../out/bin/nettest nettest.m -framework Foundation
 
+      - name: runmigrator (from ios-flame phone/tools; stock apps, tools/sweet-stock-apps.sh)
+        run: |
+          "$IOS_CC" -O2 -fobjc-arc -o out/bin/runmigrator phone/tools/runmigrator.m -framework Foundation
+
       - name: Sign and package
         run: |
           cd out
@@ -69,6 +74,7 @@ jobs:
           for f in bin/*; do codesign -f -s - "$f"; done
           # netsvc writes configd's dynamic store: needs its entitlements (SCDynamicStore write access)
           codesign -f -s - --entitlements ../phone/wifi/netsvc-ents.plist bin/netsvc
+          codesign -f -s - --entitlements ../phone/tools/runmigrator-ents.plist bin/runmigrator
           ls -la bin
           tar -czf ../wifi-userland.tar.gz .
 

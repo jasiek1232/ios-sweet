@@ -295,6 +295,18 @@
     always, plus optional WIFI_PKG (wifi-userland -> /private/var/local/bin, boot job org.sweet.wland unless
     WLAND_JOB=0), WIFI_FW=DIR (a copy of the phone's /var/local/fw: modem/, rmtfs/, rw/ - kept out of git) and
     WLAN_CONF=FILE (-> /private/var/local/wlan.conf, 0600). Boot image: ADT from `mkadt.py --highmem --wlan`.
+- **Stock apps (branch apps, 2026-11-30, observed + offline):** the home screen only has the /Applications apps
+  (143 entries). /private/var/staged_system_apps holds the 32 removable ones (AppleTV Books Bridge Calculator Compass
+  Contacts FaceTime Files FindMy Fitness Freeform Health Home Magnifier Maps Measure MobileCal MobileMail MobileNotes
+  MobileStore MobileTimer Music News Passbook Podcasts Reminders SequoiaTranslator Shortcuts Stocks Tips VoiceMemos
+  Weather); /private/var/containers/Bundle/Application does not exist (never installed: the first-boot data
+  migration is skipped). ios-flame's fix (HANDOFF "Stock apps on the home screen"): apps into /Applications
+  (root:wheel), LaunchServices DB deleted, rebuilt with `runmigrator .../00LaunchServicesMigrator.migrator`.
+  Ported: phone/tools/runmigrator.m (built by wifi.yml) signed with runmigrator-ents.plist = 4 entitlement names
+  (lsapplicationworkspace.rebuildappdatabases, MobileContainerManager.allowed, InstallCoordination.allowed,
+  platform-application) instead of the wrapper's full set (Jan's copy listed with tools/sweet-ents.py: 89 keys,
+  kept out of git). `tools/sweet-stock-apps.sh show|install|undo` does it over SSH (moved list + old DB kept in
+  /var/local/stock-apps). Not run yet.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
