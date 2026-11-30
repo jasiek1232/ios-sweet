@@ -42,6 +42,15 @@
   relocatable (topaz's ADSP carve-out is 0x53800000). Fixed as Linux qcom_mdt_load: relocatable -> load at
   region + (p_paddr - lowest p_paddr), mem setup size = span; an init-image failure (PAS half set up by an
   earlier try) -> PAS shutdown, init again.
+- **🎉 adspd run 2 (2026-11-30 22:48, observed): THE ADSP BOOTS.** Segments 0x53400000..0x55400000 (32 MB,
+  relocatable) loaded at 0x86700000 (15 MB of segments), init/mem setup/auth 0/0, SMP2P state 6 "ready handover"
+  after 100 ms. GLINK on the adsp edge: VERSION, the ADSP opens glink_ssr, fastrpcglink-apps-dsp,
+  LOOPBACK_CTL_LPASS, **apr_audio_svc (rcid 4)**, IPCRTR (rcid 5). QRTR: ADSP = node 5; pd-mapper from the .jsn:
+  tms/servreg -> msm/adsp/{root,sensor,audio}_pd, avs/audio -> msm/adsp/audio_pd (instance 74); the ADSP asked
+  avs/audio (1 domain), tms/pdr_enabled, tms/pddump_disabled (0). Servers announced on node 5: 0x301, 0x42
+  (servreg notifier, inst 0x4a01), 0x1004, 0x2b, 0xf x3, 0x190, 0x33 x2, 0x18. apr_audio_svc "NOT open": the
+  ADSP's OPEN came before adspd named the aux channel and was dropped. Fix: link.c remembers every remote OPEN
+  (name, rcid); link_aux_open() picks it up. Re-run after a phone reboot (the ADSP stays up, its GLINK state too).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

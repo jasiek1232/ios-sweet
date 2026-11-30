@@ -36,6 +36,9 @@ static struct chan {
 	void (*rx)(const uint8_t *d, uint32_t n);
 } chans[NCHAN];
 static int version_done;
+/* every channel the remote opened, so one we only open later (apr_audio_svc: the ADSP opens it at once) still matches */
+static struct { char name[32]; uint32_t rcid; } ropen[16];
+static int nropen;
 
 static qrtr_cb_t qrtr_cb;
 
@@ -137,6 +140,10 @@ static int rx_one(void)
 		LOG("glink: < OPEN rcid %u \"%s\"\n", p1, name);
 		/* Linux acks every remote open; our channels (IPCRTR, the aux one) get opened from our side too */
 		glink_send(GLINK_CMD_OPEN_ACK, p1, 0, NULL, 0);
+		if (nropen < 16) {
+			snprintf(ropen[nropen].name, sizeof(ropen[nropen].name), "%s", name);
+			ropen[nropen++].rcid = p1;
+		}
 		for (int i = 0; i < NCHAN; i++) {
 			struct chan *c = &chans[i];
 			if (c->name && !strcmp(name, c->name)) {
@@ -312,6 +319,11 @@ int link_aux_open(const char *name, void (*rx)(const uint8_t *d, uint32_t n), un
 	c->name = name;
 	c->lcid = 2;
 	c->rx = rx;
+	for (int i = 0; i < nropen; i++)
+		if (!strcmp(ropen[i].name, name)) {	/* the remote opened it already */
+			c->rcid = ropen[i].rcid;
+			c->opened_by_remote = 1;
+		}
 	send_open(c);
 	uint64_t end = now_ms() + timeout_ms;
 	while (now_ms() < end && !(c->open_acked && c->opened_by_remote))
