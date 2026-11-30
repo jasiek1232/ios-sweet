@@ -252,6 +252,14 @@
     ios-flame also had to move /var/preferences/SystemConfiguration/preferences.plist aside (no network services)
     so configd made a default config with a Wi-Fi service for en0. Keychain note: HackiOS's wrap is a fixed XOR,
     no real protection of stored passwords (no SEP).
+  - **🎉 WI-FI IN SETTINGS (miami-boot-wifi4.img = kernel 0134 + ADT --wlan, log127, wland-auto2, 2026-11-30 17:50,
+    observed):** wland auto: `bridge: /dev/wlan open: en0 and wifid`, `hello: the kernel makes en0`, joined
+    'fifirifi' (wlan.conf), `bridge: link up`. wifid runs and talks Apple80211: gets 103 CURRENT_NETWORK and 254
+    HW_SUPPORTED_CHANNELS (answered), sets 383 (4104 bytes) and gets 51 COUNTRY_CODE (REFUSED, as on ios-flame).
+    Settings -> Wi-Fi lists the nearby networks. No configd preferences.plist change was needed. SWEET TOP: wland
+    7.1 % of a core, wifid 2.9 %, SpringBoard 7.8 % (1-minute sample during bring-up). Next: nettest over en0
+    (configd DHCP), pick the network in Settings once (wifid stores the password; ios-flame saw "Unsecured" until
+    then), joining another network from Settings (untested on ios-flame too).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
