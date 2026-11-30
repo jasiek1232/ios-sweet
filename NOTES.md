@@ -198,6 +198,21 @@
     trapped, so they worked with the same loop. Linux's readl/writel are plain `ldr wN, [xM]` asm for this reason.
     Patch **0133** (`0133-miami-pmem-single-mmio.patch`): pm_mmio_rd32/wr32 inline asm (`ldr %w0, [%1]`,
     `str %w0, [%1]`), now `ldr w10, [x0]`. Needs a kernel build + new boot image; then smmu-show again.
+  - **0133 WORKS (miami-boot-wifi3.img, log123, 2026-11-30 16:20, observed):** `wland smmu-show` answers at once:
+    `sCR0 00230406 ID0 4c017e35 ID1 50000030: 53 SMRs, 48 context banks, page 0x1000 x 64`; no SMR matches WLAN
+    0x80/0x1; first free SMR 5; would use CB4 (SCTLR 2feb6306, M = 0, CBAR 0). sCR0 bit 10 USFCFG = 1: unmatched
+    streams FAULT - consistent with the reset at the first CE DMA (unconfirmed that the fault is what resets).
+    GDSC voter regs at boot: 0x147d060 = 1, 0x147d064..6c = 0x80000000, 0x147d070..7c = 0x80000001 (not needed).
+    Next: `wland smmu` (writes SMR5/S2CR5 -> CB4, M = 0), then `WLAND_CE_TRACE=1 wland up 180` (one process: smmu
+    check sets smmu_done, rails, modem, net; plain `net` in a new process does not know the SMMU is set).
+  - **🎉 FIRST WI-FI SCAN (wland-up1, log123, 2026-11-30 16:27, observed):** `wland smmu`: `WLAN 0x80/0x1 -> CB4
+    via SMR5: SMR 80010080 S2CR 00000004 SCTLR 000000e0 CBAR 0001f000 -> ok`. Then `WLAND_CE_TRACE=1 wland up 180`:
+    copy engines, HTC, WMI, passive scans; dozens of real access points heard on 2.4 GHz ch 1-13 and 5 GHz ch 36/40/
+    48/100, RSSI -60..-97 dBm, WPA2/WPA3/open decoded; no reset, no SMMU trouble. Chain that works on miami:
+    kernel 0133 (single ldr/str MMIO) -> wland smmu (identity stream) -> wlan-power (RPM) -> modem PAS boot ->
+    rmtfs/pd-mapper/tftp -> WLFW mission mode -> radio (ath10k-snoc CE/HTC/WMI). Not yet tried: join (wlan.conf
+    ssid=/psk= in /var/local/wlan.conf), DHCP over utun (ipnet.c; netsvc from ios-flame phone/tools is NOT in this
+    repo, so no configd/default route yet - ping the router directly), /dev/wlan bridge (kernel 0123 not ported).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
