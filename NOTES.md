@@ -295,6 +295,43 @@
     always, plus optional WIFI_PKG (wifi-userland -> /private/var/local/bin, boot job org.sweet.wland unless
     WLAND_JOB=0), WIFI_FW=DIR (a copy of the phone's /var/local/fw: modem/, rmtfs/, rw/ - kept out of git) and
     WLAN_CONF=FILE (-> /private/var/local/wlan.conf, 0600). Boot image: ADT from `mkadt.py --highmem --wlan`.
+- **Stock apps (branch apps, 2026-11-30, observed + offline):** the home screen only has the /Applications apps
+  (143 entries). /private/var/staged_system_apps holds the 32 removable ones (AppleTV Books Bridge Calculator Compass
+  Contacts FaceTime Files FindMy Fitness Freeform Health Home Magnifier Maps Measure MobileCal MobileMail MobileNotes
+  MobileStore MobileTimer Music News Passbook Podcasts Reminders SequoiaTranslator Shortcuts Stocks Tips VoiceMemos
+  Weather); /private/var/containers/Bundle/Application does not exist (never installed: the first-boot data
+  migration is skipped). ios-flame's fix (HANDOFF "Stock apps on the home screen"): apps into /Applications
+  (root:wheel), LaunchServices DB deleted, rebuilt with `runmigrator .../00LaunchServicesMigrator.migrator`.
+  Ported: phone/tools/runmigrator.m (built by wifi.yml) signed with runmigrator-ents.plist = 4 entitlement names
+  (lsapplicationworkspace.rebuildappdatabases, MobileContainerManager.allowed, InstallCoordination.allowed,
+  platform-application) instead of the wrapper's full set (Jan's copy listed with tools/sweet-ents.py: 89 keys,
+  kept out of git). `tools/sweet-stock-apps.sh show|install|undo` does it over SSH (moved list + old DB kept in
+  /var/local/stock-apps). Not run yet.
+  - **First install run (2026-11-30 20:50, observed):** 32 apps moved, DB set aside
+    (/private/var/mobile/Containers/Data/InternalDaemon/3EC5A681-.../Library/Caches/com.apple.LaunchServices-4035-v2.csstore),
+    lsd restarted; runmigrator with the 4-key entitlements blocks silently (only "running <LSDatabaseMigrator>",
+    lsd ~0.1 s CPU/min, no new csstore); UI frozen meanwhile (no app database). Undo + reboot. Next: sign with the
+    wrapper's full set via repository secret RUNMIGRATOR_ENTS_B64 (wifi.yml decodes it, plutil -lint, codesign).
+  - **Second run, full entitlements (os_log via sweet-oslog.sh, 2026-11-30 19:58Z, observed):** lsd DID rebuild:
+    "finished enumerating system content", "Saved system content database", `LSNotificationDatabaseSeedingComplete`
+    ~20 s after the restart; runmigrator then ran its ManagedConfiguration step ("applyRestrictionDictionary
+    complete with result 1") and never returned (no CPU, no log). The 32 apps were registered from their stubs in
+    /System/Library/AppPlaceholders/*.app ("Placeholder detected - Flagging bundle ... incomplete",
+    LSBundleClassSystemPlaceholder) - the "placeholders removed" step of ios-flame. Script now: placeholders of the
+    moved apps set aside too (undo puts them back), runmigrator run in the background and stopped once the new
+    csstore has not grown for 20 s (max 600 s).
+  - **🎉 STOCK APPS WORK (third run + reboot, 2026-11-30 22:00, observed):** placeholders set aside (32), DB set
+    aside, lsd restarted, runmigrator (full entitlements) stopped by hand; no new main csstore before the reboot (only
+    `SystemDataOnly-com.apple.LaunchServices-4035-v2.csstore`, which the old pattern missed). After a reboot all 32
+    apps are on the home screen and open. Script now: '*com.apple.LaunchServices*.csstore' (both files), runmigrator
+    stopped after 90 s, then "reboot". Open: is runmigrator needed at all (lsd seeded by itself after the restart in
+    run 2)? Doing the same offline in sweet-root-tweaks.py for fresh images (move + placeholders + no DB) is untested.
+  - **Fresh images (offline, tested on a fake root only):** sweet-root-tweaks.py step **stockapps** (also `--only
+    stockapps`): apps -> /Applications (root:wheel), their placeholders and every '*com.apple.LaunchServices*.csstore'
+    under InternalDaemon/*/Library/Caches into /private/var/local/stock-apps (moved.txt, placeholders.txt,
+    lsdb.txt "N /path": the layout sweet-stock-apps.sh undo reads); idempotent (second run: 0/0/0).
+    metal-install.sh runs it unless STOCK_APPS=0. Untested on a real first boot: without runmigrator, does lsd seed
+    by itself? (run 2's log says it does after a restart.) Fallback: `sweet-stock-apps.sh install` + reboot.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

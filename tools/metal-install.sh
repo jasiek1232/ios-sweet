@@ -204,6 +204,14 @@ if [[ -n ${SSH_PKG:-} ]]; then
 	ls -la "$sshd" | head -20
 fi
 
+# The 32 removable stock apps (Calculator, Clock, Notes, ...): into /Applications, their AppPlaceholders stubs and
+# LaunchServices' database set aside in /private/var/local/stock-apps (sweet-root-tweaks.py stockapps step; lsd
+# rebuilds the database at the first boot; tools/sweet-stock-apps.sh undo reverses it). STOCK_APPS=0 skips it.
+if [[ ${STOCK_APPS:-1} != 0 ]]; then
+	echo "== stock apps"
+	python3 "$here/sweet-root-tweaks.py" --only stockapps "$mnt"
+fi
+
 # Wi-Fi (branch wifi; kernel 0133/0134 and an ADT made with tools/mkadt.py --wlan):
 #   configd's preferences.plist gets a Wi-Fi service for en0 if it has none (always; sweet-root-tweaks.py network step)
 #   optional: WIFI_PKG=wifi-userland.tar.gz   (artifact of the workflow "wifi") -> /private/var/local/bin/{wland,netsvc,...}

@@ -7,6 +7,7 @@ name: wifi
 #            run (smem smp2p items item smp2p-init boot shutdown); the rest refuse, as they still have SM8150 addresses.
 #   netsvc   publishes an interface + lease to configd (default route, DNS); wland runs it for the WLAN utun
 #   nettest  DNS, TCP, then HTTPS, to check the connection end to end
+#   runmigrator  one DataMigration plugin by hand (not Wi-Fi: tools/sweet-stock-apps.sh uses it for the stock apps)
 # Output: artifact "wifi-userland" (wifi-userland.tar.gz): bin/pmem, bin/wlprobe, bin/wland, bin/netsvc, bin/nettest. Install by hand over SSH:
 #   scp -O bin/* root@192.168.7.2:/private/var/local/bin/
 
@@ -56,7 +57,13 @@ jobs:
           "$IOS_CC" -O2 -fobjc-arc -o ../../out/bin/netsvc netsvc.m -framework Foundation -framework SystemConfiguration
           "$IOS_CC" -O2 -fobjc-arc -o ../../out/bin/nettest nettest.m -framework Foundation
 
+      - name: runmigrator (from ios-flame phone/tools; stock apps, tools/sweet-stock-apps.sh)
+        run: |
+          "$IOS_CC" -O2 -fobjc-arc -o out/bin/runmigrator phone/tools/runmigrator.m -framework Foundation
+
       - name: Sign and package
+        env:
+          RUNMIGRATOR_ENTS_B64: ${{ secrets.RUNMIGRATOR_ENTS_B64 }}
         run: |
           cd out
           # weak imports = functions newer than iOS 16: NULL on the phone, a crash at pc 0 (see ssh.yml)
@@ -69,6 +76,19 @@ jobs:
           for f in bin/*; do codesign -f -s - "$f"; done
           # netsvc writes configd's dynamic store: needs its entitlements (SCDynamicStore write access)
           codesign -f -s - --entitlements ../phone/wifi/netsvc-ents.plist bin/netsvc
+          # runmigrator: with the repository secret RUNMIGRATOR_ENTS_B64 (base64 of the entitlements of the phone's own
+          # com.apple.migrationpluginwrapper, from tools/sweet-ents.py; Apple's list, so not in git) when it is set,
+          # else the 4 names in phone/tools/runmigrator-ents.plist (not enough for the LaunchServices migrator: it blocks)
+          if [ -n "${RUNMIGRATOR_ENTS_B64:-}" ]; then
+            printf '%s' "$RUNMIGRATOR_ENTS_B64" | base64 --decode > "$RUNNER_TEMP/rm-ents.plist"
+            plutil -lint "$RUNNER_TEMP/rm-ents.plist"
+            codesign -f -s - --entitlements "$RUNNER_TEMP/rm-ents.plist" bin/runmigrator
+            rm -f "$RUNNER_TEMP/rm-ents.plist"
+            echo "runmigrator: signed with the entitlements from the secret"
+          else
+            codesign -f -s - --entitlements ../phone/tools/runmigrator-ents.plist bin/runmigrator
+            echo "runmigrator: signed with phone/tools/runmigrator-ents.plist (no secret RUNMIGRATOR_ENTS_B64)"
+          fi
           ls -la bin
           tar -czf ../wifi-userland.tar.gz .
 
