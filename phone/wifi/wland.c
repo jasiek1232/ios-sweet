@@ -15,7 +15,8 @@
  *   wland boot              power votes + PAS boot of the modem + wait for ready
  *   wland smmu              the WLAN DMA stream through a translation-off SMMU bank (radio.c)
  *   wland up [SECS]         all of it from a fresh boot, then the radio: copy engines, WMI, passive scans
- *   wland auto              the boot job (launchd org.iosonpixel.wland): `up 0` once per phone boot, log in
+ *   wland auto              the boot job (launchd org.sweet.wland, tools/sweet-launchd.py wland add): `up 0`
+ *                           (SMMU stream, rails, modem, join, DHCP, netsvc) once per phone boot, log in
  *                           /var/local/wland.log (last boot's: .prev); off with /var/local/wland.off or sweetwifi=0
  * While joined, SIGUSR1 drops the link (tests the rejoin).
  */
@@ -759,13 +760,13 @@ int main(int argc, char **argv)
 	}
 	/* miami port in progress: only these commands use miami's (SM6375) addresses so far. Everything else still
 	 * has the Pixel 4's (SM8150) and would write to the wrong hardware, so it refuses to run. */
-	static const char *const ported[] = { "smem", "smp2p", "items", "item", "smp2p-init", "boot", "shutdown", "net", "wlan-power", "smmu", "smmu-show", "up" };
+	static const char *const ported[] = { "smem", "smp2p", "items", "item", "smp2p-init", "boot", "shutdown", "net", "wlan-power", "smmu", "smmu-show", "up", "auto" };
 	int is_ported = 0;
 	for (unsigned i = 0; i < sizeof(ported) / sizeof(ported[0]); i++)
 		if (!strcmp(argv[1], ported[i]))
 			is_ported = 1;
 	if (!is_ported) {
-		fprintf(stderr, "wland %s: not ported to miami (SM6375) yet; ported: smem smp2p items item smp2p-init boot shutdown net wlan-power smmu smmu-show up\n",
+		fprintf(stderr, "wland %s: not ported to miami (SM6375) yet; ported: smem smp2p items item smp2p-init boot shutdown net wlan-power smmu smmu-show up auto\n",
 			argv[1]);
 		return 2;
 	}

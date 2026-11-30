@@ -228,6 +228,13 @@
     How to run (by hand, each phone boot): `wland smmu`, then `wland up 0` (wlan.conf in /var/local, netsvc and
     wland in /var/local/bin). Open: start it at boot (launchd job), Settings -> Wi-Fi (kernel en0/Apple80211, ios-flame
     0123 + wifid), merge `wifi` to main.
+  - **Wi-Fi at boot (offline, not booted yet):** `wland auto` enabled on miami (ios-flame's boot mode: `up 0` once per
+    boot - SMMU stream, rails, modem, join, DHCP, netsvc - stamp /var/local/wland.boot, log /var/local/wland.log +
+    .prev, lifts its own jetsam limit to 2048 MB; off with /var/local/wland.off or boot-arg sweetwifi=0).
+    `tools/sweet-launchd.py wland add|remove` puts the launchd job org.sweet.wland (RunAtLoad, root, no KeepAlive)
+    into the phone's /System/Library/xpc/launchd.plist over SSH (tested against a fake plist only). NEEDS kernel 0133:
+    with an older kernel the SMMU read stalls a CPU at boot and holds /dev/pmem (touch /var/local/wland.off first if
+    booting an older image).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

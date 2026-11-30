@@ -5,6 +5,8 @@
   tools/sweet-launchd.py off LABEL...           turn jobs off (effective at the next boot)
   tools/sweet-launchd.py on LABEL...            undo
   tools/sweet-launchd.py show LABEL             print one job
+  tools/sweet-launchd.py wland add|remove       the Wi-Fi boot job org.sweet.wland: `wland auto` once per boot
+                                                (needs kernel 0133+ and /private/var/local/bin/{wland,netsvc})
 
   --host root@192.168.7.2 (default), or an ~/.ssh/config name such as phone
 
@@ -70,7 +72,7 @@ def find(plist, label):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--host', default='root@192.168.7.2')
-    ap.add_argument('cmd', choices=['list', 'off', 'on', 'show'])
+    ap.add_argument('cmd', choices=['list', 'off', 'on', 'show', 'wland'])
     ap.add_argument('args', nargs='*')
     a = ap.parse_args()
     raw, plist = load(a.host)
@@ -87,6 +89,32 @@ def main():
         for s, k, j in find(plist, a.args[0]):
             print(s, k)
             print(plistlib.dumps(j).decode())
+        return
+
+    if a.cmd == 'wland':
+        # Wi-Fi at boot (branch wifi): wland auto = `up 0` once per phone boot (stamp /var/local/wland.boot), log in
+        # /var/local/wland.log (.prev = the boot before), off without editing this with /var/local/wland.off or the
+        # boot-arg sweetwifi=0. It lifts its own jetsam limit (ios-flame: launchd's limit killed it mid-firmware).
+        key = '/System/Library/LaunchDaemons/org.sweet.wland.plist'
+        what = a.args[0] if a.args else ''
+        if what == 'add':
+            plist['LaunchDaemons'][key] = {
+                'Label': 'org.sweet.wland',
+                'ProgramArguments': ['/private/var/local/bin/wland', 'auto'],
+                'RunAtLoad': True,
+                'UserName': 'root',
+                'StandardOutPath': '/dev/console',
+                'StandardErrorPath': '/dev/console',
+            }
+            print('org.sweet.wland added: Wi-Fi comes up by itself at the next boot (log /var/local/wland.log)')
+        elif what == 'remove':
+            if plist['LaunchDaemons'].pop(key, None) is None:
+                print('org.sweet.wland: not there')
+                return
+            print('org.sweet.wland removed')
+        else:
+            sys.exit('usage: sweet-launchd.py wland add|remove')
+        save(a.host, plist, raw)
         return
 
     changed = 0
