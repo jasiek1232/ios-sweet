@@ -37,6 +37,11 @@
   link_aux_open/link_aux_send) and qrtr_remote_node, pdmapper.c reads .jsn when PDMAPPER_JSN_DIR is set (parser
   tested on a sample adspua.jsn). wland must behave as before - check its Wi-Fi after installing this build.
   APR ids from upstream Linux (core svc 3, AFE 4, ASM 7, ADM 8; domains apps 5, adsp 4).
+- **adspd run 1 (2026-11-30 22:45, observed):** ADSP not running before (smp2p 443/429: none); init image 0/0,
+  mem setup 0/0, then "segment 2 at 53400000 outside the region": the ADSP image is linked at 0x53400000 and
+  relocatable (topaz's ADSP carve-out is 0x53800000). Fixed as Linux qcom_mdt_load: relocatable -> load at
+  region + (p_paddr - lowest p_paddr), mem setup size = span; an init-image failure (PAS half set up by an
+  earlier try) -> PAS shutdown, init again.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

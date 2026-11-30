@@ -228,6 +228,30 @@ static int boot_adsp(void)
 		memcpy(meta + ehsz, h, ph[hash].filesz);
 		free(h);
 	}
+	/*
+	 * Linux qcom_mdt_load: the ADSP image is linked at 0x53400000 (seen 2026-11-30: "segment 2 at 53400000") and
+	 * marked relocatable (p_flags bit 27): every loadable segment goes to region + (p_paddr - lowest p_paddr), and
+	 * the memory set up for TrustZone is region + (highest end - lowest p_paddr). Not relocatable: as linked.
+	 */
+	uint64_t min_addr = ~0ull, max_addr = 0;
+	int relocate = 0;
+	for (uint32_t i = 0; i < phnum; i++) {
+		if (ph[i].type != 1 || (int)i == hash || !ph[i].memsz)
+			continue;
+		if (ph[i].flags & (1u << 27))
+			relocate = 1;
+		if (ph[i].paddr < min_addr)
+			min_addr = ph[i].paddr;
+		if ((uint64_t)ph[i].paddr + ph[i].memsz > max_addr)
+			max_addr = (uint64_t)ph[i].paddr + ph[i].memsz;
+	}
+	uint64_t span = max_addr - min_addr, reloc = relocate ? min_addr : ADSP_PA;
+	printf("boot: segments %llx..%llx (%llu KB), %s\n", (unsigned long long)min_addr, (unsigned long long)max_addr,
+	       (unsigned long long)(span >> 10), relocate ? "relocatable: loaded at 0x86700000" : "not relocatable: as linked");
+	if (relocate && span > ADSP_SIZE) {
+		fprintf(stderr, "boot: image larger than the region\n");
+		return -1;
+	}
 	uint64_t meta_pa = pm_alloc(meta_len, 0x1000);
 	if (!meta_pa)
 		return -1;
@@ -236,10 +260,20 @@ static int boot_adsp(void)
 	int64_t rc = scm(1, 2 | (2u << 6), ADSP_PAS, meta_pa, 0, &r1);
 	printf("boot: init image (%zu bytes metadata at %llx) -> %lld/%llx\n", meta_len, (unsigned long long)meta_pa,
 	       (long long)rc, (unsigned long long)r1);
-	if (rc || r1)
-		return -1;
-	rc = scm(2, 3, ADSP_PAS, ADSP_PA, ADSP_SIZE, &r1);
-	printf("boot: mem setup %llx+%llx -> %lld/%llx\n", ADSP_PA, ADSP_SIZE, (long long)rc, (unsigned long long)r1);
+	if (rc || r1) {
+		/* a run that stopped after init image (as the first try did) leaves the PAS state half set up */
+		int64_t s = scm(6, 1, ADSP_PAS, 0, 0, &r1);
+		printf("boot: shutdown (to clear an earlier try) -> %lld/%llx; init image again\n", (long long)s,
+		       (unsigned long long)r1);
+		rc = scm(1, 2 | (2u << 6), ADSP_PAS, meta_pa, 0, &r1);
+		printf("boot: init image -> %lld/%llx\n", (long long)rc, (unsigned long long)r1);
+		if (rc || r1)
+			return -1;
+	}
+	uint64_t setup = relocate ? span : ADSP_SIZE;
+	rc = scm(2, 3, ADSP_PAS, ADSP_PA, setup, &r1);
+	printf("boot: mem setup %llx+%llx -> %lld/%llx\n", ADSP_PA, (unsigned long long)setup, (long long)rc,
+	       (unsigned long long)r1);
 	if (rc || r1)
 		return -1;
 	uint64_t total = 0;
@@ -247,7 +281,7 @@ static int boot_adsp(void)
 	for (uint32_t i = 0; i < phnum; i++) {
 		if (ph[i].type != 1 || (int)i == hash || !ph[i].memsz)
 			continue;
-		uint64_t pa = ph[i].paddr;
+		uint64_t pa = ADSP_PA + (ph[i].paddr - reloc);
 		if (pa < ADSP_PA || pa + ph[i].memsz > ADSP_PA + ADSP_SIZE) {
 			fprintf(stderr, "boot: segment %u at %llx outside the region\n", i, (unsigned long long)pa);
 			return -1;
