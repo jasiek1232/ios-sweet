@@ -5,6 +5,16 @@
 #include "smem.h"
 #include "miami.h"
 
+/*
+ * The remote end: the modem for wland; the audio build (phone/audio) sets GLINK_HOST 2 (ADSP: SMEM host / GLINK
+ * remote pid 2) and GLINK_IPCC 3 (IPCC client LPASS), DT qcom,glink adsp edge on miami.
+ */
+#ifndef GLINK_HOST
+#define GLINK_HOST	SMEM_HOST_MODEM
+#endif
+#ifndef GLINK_IPCC
+#define GLINK_IPCC	IPCC_CLIENT_MPSS
+#endif
 #define DESC_ITEM	478
 #define FIFO_TX_ITEM	479	/* ours: apps -> modem */
 #define FIFO_RX_ITEM	480	/* the modem's */
@@ -22,14 +32,14 @@ static uint32_t tx_len, rx_len;
 int glink_init(void)
 {
 	uint32_t sz;
-	if (smem_alloc(SMEM_HOST_MODEM, DESC_ITEM, 32, &desc) ||
-	    smem_alloc(SMEM_HOST_MODEM, FIFO_TX_ITEM, 16384, &tx_fifo) ||
-	    smem_get(SMEM_HOST_MODEM, FIFO_TX_ITEM, &tx_fifo, &tx_len)) {
+	if (smem_alloc(GLINK_HOST, DESC_ITEM, 32, &desc) ||
+	    smem_alloc(GLINK_HOST, FIFO_TX_ITEM, 16384, &tx_fifo) ||
+	    smem_get(GLINK_HOST, FIFO_TX_ITEM, &tx_fifo, &tx_len)) {
 		fprintf(stderr, "glink: smem items\n");
 		return -1;
 	}
-	if (smem_get(SMEM_HOST_MODEM, FIFO_RX_ITEM, &rx_fifo, &rx_len)) {
-		fprintf(stderr, "glink: the modem has no rx fifo (item 480)\n");
+	if (smem_get(GLINK_HOST, FIFO_RX_ITEM, &rx_fifo, &rx_len)) {
+		fprintf(stderr, "glink: the remote (host %u) has no rx fifo (item 480)\n", GLINK_HOST);
 		return -1;
 	}
 	(void)sz;
@@ -74,7 +84,7 @@ int glink_send(uint16_t cmd, uint16_t p1, uint32_t p2, const void *data, size_t 
 	head = tx_write(head, buf, padded);
 	__asm__ volatile("dsb sy" ::: "memory");
 	wr32(TX_HEAD, head);
-	ipcc_send(IPCC_CLIENT_MPSS, IPCC_SIG_GLINK);
+	ipcc_send(GLINK_IPCC, IPCC_SIG_GLINK);
 	return 0;
 }
 

@@ -26,6 +26,17 @@
   "apr_audio_svc", AVCS version query; (3) speaker test tone: amp init over I2C (GENI SE 0x4c90000), AFE port
   0x1002 (MI2S clocks via AFE), ASM/ADM stream from a buffer (SMMU SID 0xa1 identity); (4) iOS: /dev ring +
   RedwoodAudio-style HAL plug-in or kernel IOAudio; (5) WCD9370/SoundWire for earpiece, mics, headset.
+- **Firmware found (2026-11-30, observed):** modem_b.img image/ has adsp.mdt + adsp.b00-b34 (no b11) and
+  adspr.jsn, adsps.jsn, adspua.jsn; dsp_b.img holds the ADSP's loadable modules (decoders, fluence, sensors
+  lsm6dst, fastrpc_shell_0) - not needed for a first tone, probably. Copied to Jan's ~/fw/audio (not in git).
+- **Step 2 (offline, not run yet): `adspd`** (phone/audio/adspd.c, built by wifi.yml): `boot` = SMP2P out 429 +
+  PAS id 1 at 0x86700000+32M from /var/local/fw/adsp + wait slave-kernel ready; `up [SECS]` = boot + GLINK on host
+  2 / IPCC 3 (IPCRTR, QRTR HELLO -> pd-mapper from the .jsn files) + channel "apr_audio_svc" + APR
+  AVCS_CMD_ADSP_EVENT_GET_STATE (0x1290C) until 1 + AVCS_GET_VERSIONS; `smp2p`. Shared code changed for it:
+  glink.c GLINK_HOST/GLINK_IPCC (default modem), link.c two channels (IPCRTR + one aux opened by name;
+  link_aux_open/link_aux_send) and qrtr_remote_node, pdmapper.c reads .jsn when PDMAPPER_JSN_DIR is set (parser
+  tested on a sample adspua.jsn). wland must behave as before - check its Wi-Fi after installing this build.
+  APR ids from upstream Linux (core svc 3, AFE 4, ASM 7, ADM 8; domains apps 5, adsp 4).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

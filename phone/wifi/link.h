@@ -26,8 +26,12 @@ uint64_t link_ms(void);		/* since the first call */
 int link_up(qrtr_cb_t cb, unsigned timeout_ms);
 int link_poll(unsigned ms);		/* handle what arrived; for ms (0 = just once) */
 int link_send(const void *data, uint32_t len);
+/* a second GLINK channel opened from our side by name (audio: "apr_audio_svc"), its packets to rx */
+int link_aux_open(const char *name, void (*rx)(const uint8_t *d, uint32_t n), unsigned timeout_ms);
+int link_aux_send(const void *data, uint32_t len);
 int qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
 	      const void *payload, uint32_t len);
+extern uint32_t qrtr_remote_node;	/* where NEW_SERVER goes (default the modem, node 0) */
 int qrtr_new_server(uint32_t service, uint32_t version, uint32_t instance, uint32_t port);
 int qrtr_resume_tx(const struct qrtr_hdr *h);
 

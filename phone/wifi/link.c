@@ -1,7 +1,10 @@
 /*
  * The IPCRTR channel over GLINK, and QRTR on it: enough of Linux
- * qcom_glink_native.c and net/qrtr to talk QMI to the modem. Polled, one
- * channel. The modem is QRTR node 0; we are node 1.
+ * qcom_glink_native.c and net/qrtr to talk QMI to the modem. Polled. The modem
+ * is QRTR node 0; we are node 1. Channel 0 is IPCRTR (opened when the remote
+ * opens it, as before); channel 1 is optional, opened from our side by name with
+ * link_aux_open() (the audio build: APR on "apr_audio_svc" to the ADSP), its
+ * packets go to its own callback. GLINK_IPCC: see glink.c.
  */
 #include <stdio.h>
 #include <string.h>
@@ -11,21 +14,28 @@
 #include "link.h"
 #include "pmem.h"
 
-#define LCID		1
+#ifndef GLINK_IPCC
+#define GLINK_IPCC	IPCC_CLIENT_MPSS
+#endif
 #define N_INTENTS	8
 #define INTENT_SIZE	4096
 #define FEAT_INTENT_REUSE 1
+#define MAX_RINTENTS	256
+#define NCHAN		2
 
-static uint32_t rcid;
-static int open_tx, open_acked, opened_by_remote, version_done;
-#define MAX_RINTENTS 256
-static struct { uint32_t size, iid; int busy; } rintent[MAX_RINTENTS];
-static int nrintent;
-static volatile int intent_req_acked;
-
-/* reassembly of a TX_DATA spread over chunks */
-static uint8_t rxbuf[65536];
-static uint32_t rxoff;
+/* lcid = ours (index + 1), rcid = the remote's id for the same channel */
+static struct chan {
+	const char *name;
+	uint32_t lcid, rcid;
+	int open_tx, open_acked, opened_by_remote;
+	struct { uint32_t size, iid; int busy; } rintent[MAX_RINTENTS];
+	int nrintent;
+	volatile int intent_req_acked;
+	uint8_t rxbuf[65536];		/* reassembly of a TX_DATA spread over chunks */
+	uint32_t rxoff;
+	void (*rx)(const uint8_t *d, uint32_t n);
+} chans[NCHAN];
+static int version_done;
 
 static qrtr_cb_t qrtr_cb;
 
@@ -49,24 +59,46 @@ uint64_t link_ms(void)
 	return now_ms() - t0;
 }
 
-static void send_open(void)
+static void send_open(struct chan *c)
 {
-	const char name[] = "IPCRTR";
-	glink_send(GLINK_CMD_OPEN, LCID, sizeof(name), name, sizeof(name));
-	open_tx = 1;
+	uint32_t len = (uint32_t)strlen(c->name) + 1;
+	glink_send(GLINK_CMD_OPEN, (uint16_t)c->lcid, len, c->name, len);
+	c->open_tx = 1;
 }
 
-static void advertise_intents(void)
+static void advertise_intents(struct chan *c)
 {
 	uint32_t p[N_INTENTS * 2];
 	for (int i = 0; i < N_INTENTS; i++) {
 		p[2 * i] = INTENT_SIZE;
 		p[2 * i + 1] = i + 1;
 	}
-	glink_send(GLINK_CMD_INTENT, LCID, N_INTENTS, p, sizeof(p));
+	glink_send(GLINK_CMD_INTENT, (uint16_t)c->lcid, N_INTENTS, p, sizeof(p));
+}
+
+static struct chan *by_rcid(uint32_t rcid)
+{
+	for (int i = 0; i < NCHAN; i++)
+		if (chans[i].name && chans[i].opened_by_remote && chans[i].rcid == rcid)
+			return &chans[i];
+	return NULL;
+}
+
+static struct chan *by_lcid(uint32_t lcid)
+{
+	return lcid >= 1 && lcid <= NCHAN && chans[lcid - 1].name ? &chans[lcid - 1] : NULL;
 }
 
 static void handle_data(const uint8_t *d, uint32_t n);
+
+static void chans_setup(void)
+{
+	if (!chans[0].name) {
+		chans[0].name = "IPCRTR";
+		chans[0].lcid = 1;
+		chans[0].rx = handle_data;
+	}
+}
 
 /* one command from the FIFO; returns 0 if incomplete (wait for more) */
 static int rx_one(void)
@@ -103,23 +135,28 @@ static int rx_one(void)
 		glink_rx_peek(name, 8, p2 < 63 ? p2 : 63);
 		adv += nl;
 		LOG("glink: < OPEN rcid %u \"%s\"\n", p1, name);
-		/* Linux acks every remote open; only IPCRTR gets opened from our side */
+		/* Linux acks every remote open; our channels (IPCRTR, the aux one) get opened from our side too */
 		glink_send(GLINK_CMD_OPEN_ACK, p1, 0, NULL, 0);
-		if (!strcmp(name, "IPCRTR")) {
-			rcid = p1;
-			opened_by_remote = 1;
-			if (!open_tx)
-				send_open();
+		for (int i = 0; i < NCHAN; i++) {
+			struct chan *c = &chans[i];
+			if (c->name && !strcmp(name, c->name)) {
+				c->rcid = p1;
+				c->opened_by_remote = 1;
+				if (!c->open_tx)
+					send_open(c);
+			}
 		}
 		break;
 	}
-	case GLINK_CMD_OPEN_ACK:
+	case GLINK_CMD_OPEN_ACK: {
 		LOG("glink: < OPEN_ACK lcid %u\n", p1);
-		if (p1 == LCID && !open_acked) {
-			open_acked = 1;
-			advertise_intents();
+		struct chan *c = by_lcid(p1);
+		if (c && !c->open_acked) {
+			c->open_acked = 1;
+			advertise_intents(c);
 		}
 		break;
+	}
 	case GLINK_CMD_CLOSE:
 		LOG("glink: < CLOSE rcid %u\n", p1);
 		glink_send(GLINK_CMD_CLOSE_ACK, p1, 0, NULL, 0);
@@ -131,51 +168,59 @@ static int rx_one(void)
 		size_t len = 8 + (size_t)p2 * 8;
 		if (avail < len)
 			return 0;
+		struct chan *c = by_rcid(p1);
 		for (uint32_t i = 0; i < p2; i++) {
 			uint32_t pr[2];
 			glink_rx_peek(pr, 8 + i * 8, 8);
 			if (verbose_link > 1)
 				LOG("glink: < INTENT rcid %u size %u iid %u\n", p1, pr[0], pr[1]);
-			if (p1 == rcid && opened_by_remote && nrintent < MAX_RINTENTS) {	/* intent ids are per channel */
-				rintent[nrintent].size = pr[0];
-				rintent[nrintent].iid = pr[1];
-				rintent[nrintent].busy = 0;
-				nrintent++;
+			if (c && c->nrintent < MAX_RINTENTS) {	/* intent ids are per channel */
+				c->rintent[c->nrintent].size = pr[0];
+				c->rintent[c->nrintent].iid = pr[1];
+				c->rintent[c->nrintent].busy = 0;
+				c->nrintent++;
 			}
 		}
 		adv = (len + 7) & ~7u;
 		break;
 	}
 	case GLINK_CMD_RX_DONE:
-	case GLINK_CMD_RX_DONE_W_REUSE:
-		if (p1 != rcid)
+	case GLINK_CMD_RX_DONE_W_REUSE: {
+		struct chan *c = by_rcid(p1);
+		if (!c)
 			break;
 		if (verbose_link > 1)
 			LOG("glink: < RX_DONE%s iid %u\n", cmd == GLINK_CMD_RX_DONE ? "" : "_W_REUSE", p2);
-		link_stats[cmd == GLINK_CMD_RX_DONE ? 0 : 1]++;
-		for (int i = 0; i < nrintent; i++)
-			if (rintent[i].iid == p2) {
+		if (c == &chans[0])
+			link_stats[cmd == GLINK_CMD_RX_DONE ? 0 : 1]++;
+		for (int i = 0; i < c->nrintent; i++)
+			if (c->rintent[i].iid == p2) {
 				if (cmd == GLINK_CMD_RX_DONE) {
-					rintent[i] = rintent[--nrintent];
+					c->rintent[i] = c->rintent[--c->nrintent];
 				} else {
-					rintent[i].busy = 0;
+					c->rintent[i].busy = 0;
 				}
 				break;
 			}
 		break;
-	case GLINK_CMD_RX_INTENT_REQ:
+	}
+	case GLINK_CMD_RX_INTENT_REQ: {
 		/* we take any data in place, so every request is granted with a fresh intent id */
-		if (p1 == rcid) {
+		struct chan *c = by_rcid(p1);
+		if (c) {
 			static uint32_t next_iid = 100;
 			uint32_t p[2] = { p2 > INTENT_SIZE ? p2 : INTENT_SIZE, next_iid++ };
-			glink_send(GLINK_CMD_INTENT, LCID, 1, p, sizeof(p));
-			glink_send(GLINK_CMD_RX_INTENT_REQ_ACK, LCID, 1, NULL, 0);
+			glink_send(GLINK_CMD_INTENT, (uint16_t)c->lcid, 1, p, sizeof(p));
+			glink_send(GLINK_CMD_RX_INTENT_REQ_ACK, (uint16_t)c->lcid, 1, NULL, 0);
 		} else {
 			glink_send(GLINK_CMD_RX_INTENT_REQ_ACK, 0, 0, NULL, 0);
 		}
 		break;
+	}
 	case GLINK_CMD_RX_INTENT_REQ_ACK:
-		intent_req_acked = 1;
+		/* p1 = the remote's id of the channel that asked; only one request is out at a time */
+		for (int i = 0; i < NCHAN; i++)
+			chans[i].intent_req_acked = 1;
 		if (!p2)
 			LOG("glink: < RX_INTENT_REQ_ACK: refused\n");
 		break;
@@ -190,27 +235,28 @@ static int rx_one(void)
 		size_t len = 16 + chunk;
 		if (avail < len)
 			return 0;
-		if (rxoff + chunk <= sizeof(rxbuf))
-			glink_rx_peek(rxbuf + rxoff, 16, chunk);
-		rxoff += chunk;
 		adv = (len + 7) & ~7u;
-		if (p1 != rcid) {
+		struct chan *c = by_rcid(p1);
+		if (!c) {
 			LOG("glink: < TX_DATA on rcid %u (%u bytes)\n", p1, chunk);
-			rxoff = 0;
 			break;
 		}
+		if (c->rxoff + chunk <= sizeof(c->rxbuf))
+			glink_rx_peek(c->rxbuf + c->rxoff, 16, chunk);
+		c->rxoff += chunk;
 		if (!left) {
 			glink_rx_advance(adv);
-			uint32_t n = rxoff;
-			rxoff = 0;
-			glink_send(GLINK_CMD_RX_DONE_W_REUSE, LCID, p2, NULL, 0);
-			handle_data(rxbuf, n);
+			uint32_t n = c->rxoff;
+			c->rxoff = 0;
+			glink_send(GLINK_CMD_RX_DONE_W_REUSE, (uint16_t)c->lcid, p2, NULL, 0);
+			if (c->rx)
+				c->rx(c->rxbuf, n);
 			return 1;
 		}
 		break;
 	}
 	case GLINK_CMD_READ_NOTIF:
-		ipcc_send(IPCC_CLIENT_MPSS, IPCC_SIG_GLINK);	/* miami; SM8150: APCS 0x17c0000c bit 12 */
+		ipcc_send(GLINK_IPCC, IPCC_SIG_GLINK);	/* miami; SM8150: APCS 0x17c0000c bit 12 */
 		break;
 	case GLINK_CMD_SIGNALS:
 		LOG("glink: < SIGNALS %#x\n", p2);
@@ -241,53 +287,74 @@ int link_poll(unsigned ms)
 
 int link_up(qrtr_cb_t cb, unsigned timeout_ms)
 {
+	struct chan *c = &chans[0];
+	chans_setup();
 	qrtr_cb = cb;
 	if (glink_init())
 		return -1;
 	glink_send(GLINK_CMD_VERSION, 1, FEAT_INTENT_REUSE, NULL, 0);
 	uint64_t end = now_ms() + timeout_ms;
-	while (now_ms() < end && !(open_acked && opened_by_remote))
+	while (now_ms() < end && !(c->open_acked && c->opened_by_remote))
 		link_poll(10);
-	if (!(open_acked && opened_by_remote)) {
+	if (!(c->open_acked && c->opened_by_remote)) {
 		printf("glink: IPCRTR not open (version %d, remote open %d, ack %d)\n",
-		       version_done, opened_by_remote, open_acked);
+		       version_done, c->opened_by_remote, c->open_acked);
 		return -1;
 	}
-	printf("glink: IPCRTR open (rcid %u)\n", rcid);
+	printf("glink: IPCRTR open (rcid %u)\n", c->rcid);
 	return 0;
 }
 
-static int find_intent(uint32_t len)
+/* The second channel, opened from our side (after link_up); 0 once both ends have opened it. */
+int link_aux_open(const char *name, void (*rx)(const uint8_t *d, uint32_t n), unsigned timeout_ms)
+{
+	struct chan *c = &chans[1];
+	c->name = name;
+	c->lcid = 2;
+	c->rx = rx;
+	send_open(c);
+	uint64_t end = now_ms() + timeout_ms;
+	while (now_ms() < end && !(c->open_acked && c->opened_by_remote))
+		link_poll(10);
+	printf("glink: %s %s (ack %d, remote open %d, rcid %u)\n", name,
+	       c->open_acked && c->opened_by_remote ? "open" : "NOT open", c->open_acked, c->opened_by_remote, c->rcid);
+	return c->open_acked && c->opened_by_remote ? 0 : -1;
+}
+
+static int find_intent(struct chan *c, uint32_t len)
 {
 	int best = -1;
-	for (int i = 0; i < nrintent; i++)
-		if (!rintent[i].busy && rintent[i].size >= len && (best < 0 || rintent[i].size < rintent[best].size))
+	for (int i = 0; i < c->nrintent; i++)
+		if (!c->rintent[i].busy && c->rintent[i].size >= len &&
+		    (best < 0 || c->rintent[i].size < c->rintent[best].size))
 			best = i;
 	return best;
 }
 
-/* One packet into one of the modem's intents (requested if none fits), in chunks of 8K as Linux does. */
-int link_send(const void *data, uint32_t len)
+/* One packet into one of the remote's intents (requested if none fits), in chunks of 8K as Linux does. */
+static int chan_send(struct chan *c, const void *data, uint32_t len)
 {
 	uint64_t start = now_ms(), end = start + 3000;
 	int i, asked = 0;
-	while ((i = find_intent(len)) < 0) {
-		if (!asked || (intent_req_acked && asked)) {
+	while ((i = find_intent(c, len)) < 0) {
+		if (!asked || (c->intent_req_acked && asked)) {
 			if (asked > 3)
 				goto fail;
-			intent_req_acked = 0;
-			link_stats[2]++;
-			glink_send(GLINK_CMD_RX_INTENT_REQ, LCID, len, NULL, 0);
+			c->intent_req_acked = 0;
+			if (c == &chans[0])
+				link_stats[2]++;
+			glink_send(GLINK_CMD_RX_INTENT_REQ, (uint16_t)c->lcid, len, NULL, 0);
 			asked++;
 		}
 		if (now_ms() > end)
 			goto fail;
 		link_poll(1);
 	}
-	link_stats[3] += (unsigned)(now_ms() - start);
-	rintent[i].busy = 1;
+	if (c == &chans[0])
+		link_stats[3] += (unsigned)(now_ms() - start);
+	c->rintent[i].busy = 1;
 	if (verbose_link > 1)
-		LOG("glink: > TX %u bytes in iid %u (size %u)\n", len, rintent[i].iid, rintent[i].size);
+		LOG("glink: > TX %u bytes in iid %u (size %u)\n", len, c->rintent[i].iid, c->rintent[i].size);
 	const uint8_t *d = data;
 	for (uint32_t off = 0; off < len;) {
 		uint32_t chunk = len - off > 8192 ? 8192 : len - off;
@@ -295,7 +362,8 @@ int link_send(const void *data, uint32_t len)
 		uint32_t hdr[2] = { chunk, len - off - chunk };
 		memcpy(b, hdr, 8);
 		memcpy(b + 8, d + off, chunk);
-		while (glink_send(off ? GLINK_CMD_TX_DATA_CONT : GLINK_CMD_TX_DATA, LCID, rintent[i].iid, b, 8 + chunk)) {
+		while (glink_send(off ? GLINK_CMD_TX_DATA_CONT : GLINK_CMD_TX_DATA, (uint16_t)c->lcid, c->rintent[i].iid,
+				  b, 8 + chunk)) {
 			if (now_ms() > end)
 				goto fail;
 			link_poll(1);
@@ -304,8 +372,18 @@ int link_send(const void *data, uint32_t len)
 	}
 	return 0;
 fail:
-	printf("glink: cannot send %u bytes (intents %d)\n", len, nrintent);
+	printf("glink: %s: cannot send %u bytes (intents %d)\n", c->name, len, c->nrintent);
 	return -1;
+}
+
+int link_send(const void *data, uint32_t len)
+{
+	return chan_send(&chans[0], data, len);
+}
+
+int link_aux_send(const void *data, uint32_t len)
+{
+	return chans[1].name ? chan_send(&chans[1], data, len) : -1;
 }
 
 /* ---- QRTR ---- */
@@ -343,10 +421,13 @@ int qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_
 	return link_send(b, sizeof(hd) + padded);
 }
 
+/* the node our NEW_SERVER announcements go to: the modem (0); adspd sets the ADSP's node from its HELLO */
+uint32_t qrtr_remote_node = QRTR_NODE_MODEM;
+
 int qrtr_new_server(uint32_t service, uint32_t version, uint32_t instance, uint32_t port)
 {
 	uint32_t pkt[5] = { QRTR_TYPE_NEW_SERVER, service, (version & 0xff) | (instance << 8), QRTR_NODE_APPS, port };
-	return qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, QRTR_NODE_MODEM, QRTR_PORT_CTRL, pkt, sizeof(pkt));
+	return qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, qrtr_remote_node, QRTR_PORT_CTRL, pkt, sizeof(pkt));
 }
 
 /* After a packet with confirm_rx: tell the sender it may go on (Linux qrtr_port_post: RESUME_TX). */
