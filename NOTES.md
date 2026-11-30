@@ -169,6 +169,16 @@
     net N` marks the stream done without touching the SMMU (copy engines get physical addresses; only works if SID
     0x80 bypasses; else the SMMU blocks the DMA and HTC times out). Next test: `wland boot`, then
     `WLAND_NO_SMMU=1 wland net 180`.
+  - **WLAND_NO_SMMU run (wland-net3, log120, 2026-11-29 ~23:00, observed):** modem boot, rmtfs, tftp
+    (wlanmdsp.mbn 3886 blocks), WLFW: MSA regions already assigned (hyp_assign -2, fine), BDF bdwlan_miami_ipa.bin
+    sent, FW READY, mission mode; `radio: ce: host memory a0400000..a04a5000`, then a silent reset (no panic, kernel
+    log just stops). Not known which step: the first CE register access (wrapper RRI write 0x0ca4c004), the ring
+    programming, or the copy engines' DMA (RRI updates to 0xa04xxxxx) through an SMMU that blocks SID 0x80.
+    Upstream sm6375.dtsi: wifi@c800000 qcom,wcn3990-wifi, no clocks, iommus <&apps_smmu 0x80 0x1>; its apps_smmu is
+    a plain arm,mmu-500 (Linux programs it) with power-domains = HLOS1_VOTE_MM_SNOC_MMU_TBU_RT/NRT_GDSC +
+    HLOS1_VOTE_TURING_MMU_TBU0_GDSC - so HLOS CAN reach the SMMU, maybe only with those TBU GDSC votes on (guess;
+    would explain the smmu-show stall). Downstream icnss: smmu_iova_ipa 0xb0000000+64K, iova pool 0xa0000000+256M.
+    New: `WLAND_CE_TRACE=1|2` prints each CE register access before doing it (+50 ms), 2 stops after ring setup.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <CommonCrypto/CommonKeyDerivation.h>
 #include <CommonCrypto/CommonSymmetricKeywrap.h>
@@ -227,8 +228,42 @@ static int ce_host_tx(uint32_t c) { return c == 0 || c == 3 || c == 4; }
 static uint32_t ce_tx_slots(uint32_t c) { return MIN(ce[c].src_n, (uint32_t)TX_SLOTS_MAX); }
 static uint32_t ce_tx_sz(uint32_t c) { return ce_attr[c].src_max; }
 static uint32_t pow2(uint32_t n) { uint32_t p = 1; while (p < n) p <<= 1; return p; }
-static uint32_t ce_rd(uint32_t c, uint32_t o) { return rd32(CE_PA + c * 0x1000ull + o); }
-static void ce_wr(uint32_t c, uint32_t o, uint32_t v) { wr32(CE_PA + c * 0x1000ull + o, v); }
+/*
+ * miami: the phone reset silently right after "ce: host memory" (wland-net3, log120, WLAND_NO_SMMU=1). To see which
+ * access does it, WLAND_CE_TRACE=1 prints every copy engine register access of ce_start BEFORE making it and waits
+ * 50 ms, so the line reaches the host before a reset; the last line printed is the access that killed the phone (or,
+ * if "rings programmed" shows, the reset came later, from the copy engines' DMA). WLAND_CE_TRACE=2 also stops there,
+ * before HTC.
+ */
+static int ce_trace;
+static void ce_note(const char *op, uint64_t pa, uint32_t v)
+{
+	if (!ce_trace)
+		return;
+	if (op[0] == 'w')
+		LOG("ce: trace %s %09llx <- %08x", op, (unsigned long long)pa, v);
+	else
+		LOG("ce: trace %s %09llx", op, (unsigned long long)pa);
+	usleep(50000);
+}
+static uint32_t ce_rd(uint32_t c, uint32_t o)
+{
+	ce_note("rd", CE_PA + c * 0x1000ull + o, 0);
+	uint32_t v = rd32(CE_PA + c * 0x1000ull + o);
+	if (ce_trace)
+		LOG("ce: trace    = %08x", v);
+	return v;
+}
+static void ce_wr(uint32_t c, uint32_t o, uint32_t v)
+{
+	ce_note("wr", CE_PA + c * 0x1000ull + o, v);
+	wr32(CE_PA + c * 0x1000ull + o, v);
+}
+static void ce_wrap_wr(uint32_t o, uint32_t v)
+{
+	ce_note("wr", CE_PA + o, v);
+	wr32(CE_PA + o, v);
+}
 
 static void desc_put(uint64_t pa, uint64_t addr, uint16_t nbytes, uint16_t flags)
 {
@@ -272,9 +307,15 @@ static int ce_start(void)
 		}
 	}
 	LOG("ce: host memory %llx..%llx", (unsigned long long)POOL_PA, (unsigned long long)pool_next);
+	ce_trace = getenv("WLAND_CE_TRACE") ? atoi(getenv("WLAND_CE_TRACE")) : 0;
+	if (ce_trace) {
+		LOG("ce: trace on (%d): CE0 at %09llx, reads first", ce_trace, (unsigned long long)CE_PA);
+		ce_rd(0, CTRL1);		/* a plain read of CE0 before any write */
+		ce_rd(0, SR_WR_IDX);
+	}
 	/* the CE writes its read indices to rri[ce] (source [15:0], destination [31:16]) */
-	wr32(CE_PA + WRAP_RRI_LO, (uint32_t)rri_pa);
-	wr32(CE_PA + WRAP_RRI_HI, (uint32_t)(rri_pa >> 32) & ADDR_HI_MASK);
+	ce_wrap_wr(WRAP_RRI_LO, (uint32_t)rri_pa);
+	ce_wrap_wr(WRAP_RRI_HI, (uint32_t)(rri_pa >> 32) & ADDR_HI_MASK);
 	for (uint32_t c = 0; c < CE_COUNT; c++)
 		ce_wr(c, CTRL1, ce_rd(c, CTRL1) | CTRL1_RRI_UPD);
 	for (uint32_t c = 0; c < CE_COUNT; c++) {
@@ -306,6 +347,12 @@ static int ce_start(void)
 	}
 	ce_up = 1;
 	LOG("ce: %u rings programmed, rx buffers posted", CE_COUNT);
+	if (ce_trace >= 2) {
+		ce_trace = 0;
+		LOG("ce: WLAND_CE_TRACE=2: stopping before HTC (rings stay programmed)");
+		return -1;
+	}
+	ce_trace = 0;
 	return 0;
 }
 
