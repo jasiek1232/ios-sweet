@@ -240,6 +240,54 @@
     SMMU stream ok, joined at ~37 s of wland's clock, DHCP ACK at ~39 s, `netsvc: publish utun3 -> ok`; nettest:
     dns 43 ms, tcp 63 ms, https HTTP 200 (582 ms). Safari: the page loads and shows as secure, but its content does
     not render (left for later: WebContent / rendering, not the network).
+  - **Settings -> Wi-Fi step (offline, not built yet):** kernel **0134** (`0134-miami-en0-apple80211-wifid.patch`) =
+    ios-flame 0123 (en0 + Apple80211 ioctls for wifid via topaz's redwood_* files, flame_sta/flame_wlan = /dev/wlan
+    to wland, topaz 0128 IOKit quiesce, HackiOS keystore wrap/unwrap) + 0124's flame_wlan_link_bss. Only the list
+    hunks re-placed (bsd/conf/files, files.arm64, sweet_ufs.c init after sweet_pmem_init); ios-flame's SweetSurface
+    10-bit hunk is already in ios-sweet. Full chain 0000-0134 applies with git apply on xnu-8796.141.3 (only
+    0031/0041 fail locally: their HFS files come from 0026-stage-hfs.sh, as always). Not compiled locally.
+    `tools/mkadt.py --wlan` adds /arm-io/wlan (launchd starts wifid only with it); without --wlan the ADT is
+    byte-identical to before (checked with a fixed seed). wland already has ios-flame's bridge.c: with /dev/wlan
+    it hands the radio to the kernel (no utun/netsvc; configd does DHCP on en0), without it the utun path.
+    ios-flame also had to move /var/preferences/SystemConfiguration/preferences.plist aside (no network services)
+    so configd made a default config with a Wi-Fi service for en0. Keychain note: HackiOS's wrap is a fixed XOR,
+    no real protection of stored passwords (no SEP).
+  - **🎉 WI-FI IN SETTINGS (miami-boot-wifi4.img = kernel 0134 + ADT --wlan, log127, wland-auto2, 2026-11-30 17:50,
+    observed):** wland auto: `bridge: /dev/wlan open: en0 and wifid`, `hello: the kernel makes en0`, joined
+    'fifirifi' (wlan.conf), `bridge: link up`. wifid runs and talks Apple80211: gets 103 CURRENT_NETWORK and 254
+    HW_SUPPORTED_CHANNELS (answered), sets 383 (4104 bytes) and gets 51 COUNTRY_CODE (REFUSED, as on ios-flame).
+    Settings -> Wi-Fi lists the nearby networks. No configd preferences.plist change was needed. SWEET TOP: wland
+    7.1 % of a core, wifid 2.9 %, SpringBoard 7.8 % (1-minute sample during bring-up). Next: nettest over en0
+    (configd DHCP), pick the network in Settings once (wifid stores the password; ios-flame saw "Unsecured" until
+    then), joining another network from Settings (untested on ios-flame too).
+  - **iOS's OWN DHCP ON en0 (2026-11-30 18:00, observed):** at first no IPv4 on en0 (nettest: no route). Cause: the
+    phone's /var/preferences/SystemConfiguration/preferences.plist (192 bytes, dated 1970) has only System +
+    __VERSION__, no NetworkServices/Sets; configd writes that default at its start, early in boot, before en0
+    exists (en0 appears ~30 s later, after wland's HELLO) - moving it aside and rebooting just recreated it empty.
+    Fix (by hand, once): with en0 up (NetworkInterfaces.plist: `en0 6 IEEE80211 0`), `mv preferences.plist
+    preferences.plist.empty` and kill configd (launchd restarts it: pid 35 -> 276) -> new preferences.plist (810
+    bytes) with service 280FDD7D-... on en0; Global/IPv4 PrimaryInterface en0, router + DNS 192.168.11.201, search
+    domain home.local, en0 192.168.11.139/24 from configd's DHCP; nettest dns 64 ms, tcp 66 ms, https 200 (340 ms).
+    Backups on the phone: /var/local/sc-preferences.plist.bak, preferences.plist.pre-wifi / .empty.
+    To check: it stays after a reboot (ios-flame: persists); a fresh image will need the same one-time step
+    (could be done by sweet-root-tweaks.py with a prepared preferences.plist later).
+  - **After a reboot (2026-11-30 18:35, observed):** nettest passes with nothing done by hand (configd's en0
+    service persists); Wi-Fi icon in the status bar. Settings shows the network as "Unsecured" (expected: joined by
+    wland from wlan.conf, wifid has no password for it) and the entry vanished again after a second; the phone's
+    hotspot (switched on later) was never listed. Cause found for the hotspot (and likely the vanishing): radio.c's
+    BSS table held 64 entries and never replaced one - the first scan on this street fills it - and bridge.c sent
+    them to the kernel (also 64 max) in table order, the joined network anywhere or not at all. Fix (wland only):
+    NBSS 160, a new BSSID replaces the one heard longest ago (never the joined one); bridge_list sends the joined
+    network first, then the strongest, at most 64. Display Zoom note: "Zoomed" = canvas_width 960 / canvas_height
+    2079 in /var/mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist; deleting both keys (then
+    restarting cfprefsd and rebooting) is Standard again.
+  - **🎉 JOIN FROM SETTINGS WORKS (wland with the scan-table fix, 2026-11-30 18:50, observed):** the phone's hotspot
+    'Motorola-Jasiek' is listed (bridge: 48-61 networks for wifid); picking it in Settings: `bridge: leave` (link
+    down 'fifirifi'), `bridge: join 'Motorola-Jasiek' (PMK) -> 0`, auth 0, assoc 0, 4-way handshake ->
+    `*** joined ***`, `bridge: link up`, internet works over it. The first try failed in the 4-way handshake
+    ("Authentication error" in state 4, ~3 s) - most likely a mistyped password (unconfirmed); the second try
+    joined in ~0.2 s. This is the path ios-flame never tested (ASSOCIATE -> sta_join -> FW_JOIN -> radio_join with
+    the PMK).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

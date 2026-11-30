@@ -61,10 +61,31 @@ static void bridge_list(int32_t status)
 	static struct radio_bss r;
 	static struct fw_bss b;
 	unsigned n = 0;
-	bridge_send(FW_BSS_BEGIN, NULL, 0);
-	for (unsigned i = 0; radio_heard(i, &r) == 0; i++) {
+	/*
+	 * miami: the kernel keeps 64 (flame_wlan.c FW_BSS_MAX) and radio.c up to 160: send the joined network first, then
+	 * the strongest, so a nearby hotspot is not cut off by 60 distant BSSIDs.
+	 */
+	static unsigned order[256];
+	static int16_t rssi[256];
+	uint8_t jssid[32], jbssid[6] = { 0 };
+	int joined = radio_ssid(jssid, jbssid) != 0;
+	unsigned cnt = 0;
+	for (unsigned i = 0; cnt < 256 && radio_heard(i, &r) == 0; i++) {
 		if (r.age_ms > 120000)
 			continue;			/* not heard in the last two minutes */
+		order[cnt] = i;
+		rssi[cnt] = (joined && !memcmp(r.bssid, jbssid, 6)) ? 1000 : r.rssi;
+		cnt++;
+	}
+	for (unsigned a = 1; a < cnt; a++)		/* insertion sort, strongest first */
+		for (unsigned k = a; k > 0 && rssi[k] > rssi[k - 1]; k--) {
+			unsigned to = order[k]; order[k] = order[k - 1]; order[k - 1] = to;
+			int16_t tr = rssi[k]; rssi[k] = rssi[k - 1]; rssi[k - 1] = tr;
+		}
+	bridge_send(FW_BSS_BEGIN, NULL, 0);
+	for (unsigned j = 0; j < cnt && j < 64; j++) {
+		if (radio_heard(order[j], &r) != 0)
+			continue;
 		memset(&b, 0, sizeof(b));
 		memcpy(b.bssid, r.bssid, 6);
 		memcpy(b.ssid, r.ssid, r.ssid_len);
