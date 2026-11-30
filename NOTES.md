@@ -221,6 +221,13 @@
     Now in this branch: ios-flame's `netsvc` (+ netsvc-ents.plist, SCDynamicStore write access) and `nettest`
     in phone/wifi, built by wifi.yml -> with netsvc in /var/local/bin, wland publishes the lease to configd
     (default route + DNS) and `nettest` checks DNS / TCP / HTTPS.
+  - **🎉🎉 INTERNET OVER WI-FI (wland-join2, log125, 2026-11-30 16:51, observed):** `netsvc: publish utun3 -> ok`
+    (Global/IPv4 + DNS now via utun3); `nettest`: dns apple.com 17.253.144.10 (38 ms), tcp :80 connected (75 ms),
+    https HTTP 200 "Success" (875 ms). **Safari loads google.com.** Windows PC on the LAN pings 192.168.11.139 (17-478
+    ms). radio stats after ~150 s: tx 15471 sent / 1 failed, rx 34383 frames to the IP side, no CE ring full.
+    How to run (by hand, each phone boot): `wland smmu`, then `wland up 0` (wlan.conf in /var/local, netsvc and
+    wland in /var/local/bin). Open: start it at boot (launchd job), Settings -> Wi-Fi (kernel en0/Apple80211, ios-flame
+    0123 + wifid), merge `wifi` to main.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
