@@ -779,7 +779,13 @@ static const uint16_t scan_freqs[] = {
 	5745, 5765, 5785, 5805, 5825,
 };
 #define NFREQ ((uint32_t)(sizeof(scan_freqs) / sizeof(scan_freqs[0])))
-#define NBSS 64
+/*
+ * miami: a busy street fills a 64-entry table on the first scan (log wland-up1: ~60 BSSIDs, several per access
+ * point, 2.4 + 5 GHz), and ios-flame's table never let go of an entry, so a network switched on later (a phone's
+ * hotspot) was never added. Now 160 entries, and a new network replaces the one heard longest ago (never the
+ * joined one).
+ */
+#define NBSS 160
 
 struct bss {
 	uint8_t bssid[6];
@@ -988,9 +994,21 @@ static void scan_mgmt_rx(const uint8_t *t, uint32_t len)
 		if (!memcmp(bss[i].bssid, f + 16, 6))
 			b = &bss[i];
 	if (!b) {
-		if (nbss >= NBSS)
-			return;
-		b = &bss[nbss++];
+		if (nbss >= NBSS) {
+			uint8_t joined[6] = { 0 };
+			uint8_t js[32];
+			int have = radio_ssid(js, joined) != 0;
+			for (uint32_t i = 0; i < nbss; i++) {
+				if (have && !memcmp(bss[i].bssid, joined, 6))
+					continue;
+				if (!b || bss[i].last_ms < b->last_ms)
+					b = &bss[i];
+			}
+			if (!b)
+				return;
+		} else {
+			b = &bss[nbss++];
+		}
 		memset(b, 0, sizeof(*b));
 		memcpy(b->bssid, f + 16, 6);
 		fresh = 1;

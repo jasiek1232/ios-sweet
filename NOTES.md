@@ -271,6 +271,16 @@
     Backups on the phone: /var/local/sc-preferences.plist.bak, preferences.plist.pre-wifi / .empty.
     To check: it stays after a reboot (ios-flame: persists); a fresh image will need the same one-time step
     (could be done by sweet-root-tweaks.py with a prepared preferences.plist later).
+  - **After a reboot (2026-11-30 18:35, observed):** nettest passes with nothing done by hand (configd's en0
+    service persists); Wi-Fi icon in the status bar. Settings shows the network as "Unsecured" (expected: joined by
+    wland from wlan.conf, wifid has no password for it) and the entry vanished again after a second; the phone's
+    hotspot (switched on later) was never listed. Cause found for the hotspot (and likely the vanishing): radio.c's
+    BSS table held 64 entries and never replaced one - the first scan on this street fills it - and bridge.c sent
+    them to the kernel (also 64 max) in table order, the joined network anywhere or not at all. Fix (wland only):
+    NBSS 160, a new BSSID replaces the one heard longest ago (never the joined one); bridge_list sends the joined
+    network first, then the strongest, at most 64. Display Zoom note: "Zoomed" = canvas_width 960 / canvas_height
+    2079 in /var/mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist; deleting both keys (then
+    restarting cfprefsd and rebooting) is Standard again.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
