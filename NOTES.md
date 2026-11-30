@@ -235,6 +235,23 @@
     into the phone's /System/Library/xpc/launchd.plist over SSH (tested against a fake plist only). NEEDS kernel 0133:
     with an older kernel the SMMU read stalls a CPU at boot and holds /dev/pmem (touch /var/local/wland.off first if
     booting an older image).
+  - **WI-FI AT BOOT WORKS (wland-auto1, log126, 2026-11-30 17:20, observed):** after `sweet-launchd.py wland add`
+    and a reboot into miami-boot-wifi3.img, with nothing run by hand: `wland auto: ... memory limit 2048 MB -> 0`,
+    SMMU stream ok, joined at ~37 s of wland's clock, DHCP ACK at ~39 s, `netsvc: publish utun3 -> ok`; nettest:
+    dns 43 ms, tcp 63 ms, https HTTP 200 (582 ms). Safari: the page loads and shows as secure, but its content does
+    not render (left for later: WebContent / rendering, not the network).
+  - **Settings -> Wi-Fi step (offline, not built yet):** kernel **0134** (`0134-miami-en0-apple80211-wifid.patch`) =
+    ios-flame 0123 (en0 + Apple80211 ioctls for wifid via topaz's redwood_* files, flame_sta/flame_wlan = /dev/wlan
+    to wland, topaz 0128 IOKit quiesce, HackiOS keystore wrap/unwrap) + 0124's flame_wlan_link_bss. Only the list
+    hunks re-placed (bsd/conf/files, files.arm64, sweet_ufs.c init after sweet_pmem_init); ios-flame's SweetSurface
+    10-bit hunk is already in ios-sweet. Full chain 0000-0134 applies with git apply on xnu-8796.141.3 (only
+    0031/0041 fail locally: their HFS files come from 0026-stage-hfs.sh, as always). Not compiled locally.
+    `tools/mkadt.py --wlan` adds /arm-io/wlan (launchd starts wifid only with it); without --wlan the ADT is
+    byte-identical to before (checked with a fixed seed). wland already has ios-flame's bridge.c: with /dev/wlan
+    it hands the radio to the kernel (no utun/netsvc; configd does DHCP on en0), without it the utun path.
+    ios-flame also had to move /var/preferences/SystemConfiguration/preferences.plist aside (no network services)
+    so configd made a default config with a Wi-Fi service for en0. Keychain note: HackiOS's wrap is a fixed XOR,
+    no real protection of stored passwords (no SEP).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
