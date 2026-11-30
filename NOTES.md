@@ -307,6 +307,11 @@
   platform-application) instead of the wrapper's full set (Jan's copy listed with tools/sweet-ents.py: 89 keys,
   kept out of git). `tools/sweet-stock-apps.sh show|install|undo` does it over SSH (moved list + old DB kept in
   /var/local/stock-apps). Not run yet.
+  - **First install run (2026-11-30 20:50, observed):** 32 apps moved, DB set aside
+    (/private/var/mobile/Containers/Data/InternalDaemon/3EC5A681-.../Library/Caches/com.apple.LaunchServices-4035-v2.csstore),
+    lsd restarted; runmigrator with the 4-key entitlements blocks silently (only "running <LSDatabaseMigrator>",
+    lsd ~0.1 s CPU/min, no new csstore); UI frozen meanwhile (no app database). Undo + reboot. Next: sign with the
+    wrapper's full set via repository secret RUNMIGRATOR_ENTS_B64 (wifi.yml decodes it, plutil -lint, codesign).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
