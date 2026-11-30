@@ -15,10 +15,11 @@
 # running 00LaunchServicesMigrator by hand (lsd alone waits for "seeding" forever). Reboot afterwards.
 # Nothing is deleted: the moved apps are listed in /var/local/stock-apps/moved.txt, the old database files are
 # kept in /var/local/stock-apps/lsdb (paths in lsdb.txt), the placeholders in /var/local/stock-apps/placeholders.
-# Observed on miami (os_log, 2026-11-30): lsd rebuilds the database in ~20 s, but registers each of these apps from
-# its stub in /System/Library/AppPlaceholders (LSBundleClassSystemPlaceholder, "incomplete") - ios-flame removed the
-# placeholders too - and runmigrator never returns after its last step (ManagedConfiguration ... complete), so it is
-# stopped once the new database file has stopped growing.
+# Observed on miami (os_log, 2026-11-30): lsd rebuilds the database by itself once it is gone, but registers each of
+# these apps from its stub in /System/Library/AppPlaceholders (LSBundleClassSystemPlaceholder, "incomplete") unless
+# the stubs are set aside too (ios-flame: "placeholders removed"); runmigrator never returns after its last step
+# (ManagedConfiguration ... complete) and the full database is only written after a reboot. So: run, stop runmigrator
+# after 90 s, REBOOT - then all 32 apps are on the home screen and open (2026-11-30 22:00, observed).
 set -eu
 HOST=${HOST:-root@192.168.7.2}
 cmd=${1:-show}
@@ -31,7 +32,7 @@ echo "placeholders: $(ls /System/Library/AppPlaceholders 2>/dev/null | wc -l) in
 echo "/Applications: $(ls /Applications | wc -l) entries"
 [ -f /var/local/stock-apps/moved.txt ] && echo "moved earlier by this tool: $(wc -l < /var/local/stock-apps/moved.txt)"
 echo "LaunchServices databases:"
-find /private/var -name 'com.apple.LaunchServices*.csstore' 2>/dev/null | while read -r f; do ls -l "$f"; done
+find /private/var -name '*com.apple.LaunchServices*.csstore' 2>/dev/null | while read -r f; do ls -l "$f"; done
 echo "migrators:"; ls /System/Library/DataClassMigrators | grep -i launch
 [ -x /private/var/local/bin/runmigrator ] && echo "runmigrator: installed" || echo "runmigrator: MISSING (scp it from the wifi-userland artifact)"
 PHONE
@@ -66,7 +67,7 @@ while read -r name; do
 done < "$B/moved.txt"
 echo "set aside $k placeholders from /System/Library/AppPlaceholders"
 i=0
-find /private/var -name 'com.apple.LaunchServices*.csstore' 2>/dev/null | while read -r f; do
+find /private/var -name '*com.apple.LaunchServices*.csstore' 2>/dev/null | while read -r f; do
 	i=$((i + 1))
 	echo "$i $f" >> "$B/lsdb.txt"
 	mv "$f" "$B/lsdb/$i.csstore"
@@ -77,23 +78,11 @@ sleep 3
 echo "== LaunchServices migrator (the screen does not respond until the database is back)"
 OS_ACTIVITY_DT_MODE=YES /private/var/local/bin/runmigrator "$M" > "$B/migrator.log" 2>&1 &
 mpid=$!
-last=-1; same=0; t=0
-while [ $t -lt 600 ]; do
-	sleep 5; t=$((t + 5))
-	kill -0 "$mpid" 2>/dev/null || { echo "runmigrator finished by itself after ${t} s"; break; }
-	db=$(find /private/var -name 'com.apple.LaunchServices*.csstore' 2>/dev/null | head -1)
-	size=$([ -n "$db" ] && wc -c < "$db" | tr -d ' ' || echo -1)
-	if [ "$size" -gt 0 ] && [ "$size" = "$last" ]; then same=$((same + 5)); else same=0; fi
-	last=$size
-	echo "  ${t} s: database ${size} bytes"
-	if [ $same -ge 20 ]; then
-		kill "$mpid" 2>/dev/null && echo "database stable for 20 s: runmigrator stopped (it does not return by itself here)"
-		break
-	fi
-done
+t=0
+while [ $t -lt 90 ] && kill -0 "$mpid" 2>/dev/null; do sleep 5; t=$((t + 5)); echo "  ${t} s"; done
+kill "$mpid" 2>/dev/null && echo "runmigrator stopped after ${t} s (it does not return by itself here)"
 tail -5 "$B/migrator.log"
-echo "== now: $(find /private/var -name 'com.apple.LaunchServices*.csstore' 2>/dev/null | wc -l) database file(s)"
-echo "Wait ~30 s (disk), then reboot the phone."
+echo "Done. Wait ~30 s (disk), then REBOOT the phone: lsd finishes the database at boot (give it ~2 minutes)."
 PHONE
 	;;
 undo)
@@ -110,7 +99,7 @@ if [ -f "$B/placeholders.txt" ]; then
 	done < "$B/placeholders.txt"
 fi
 if [ -f "$B/lsdb.txt" ]; then
-	find /private/var -name 'com.apple.LaunchServices*.csstore' 2>/dev/null | while read -r f; do rm -f "$f"; done
+	find /private/var -name '*com.apple.LaunchServices*.csstore' 2>/dev/null | while read -r f; do rm -f "$f"; done
 	while read -r i f; do mv "$B/lsdb/$i.csstore" "$f" && echo "restored $f"; done < "$B/lsdb.txt"
 fi
 mv "$B" "$B.undone.$(date +%s)"

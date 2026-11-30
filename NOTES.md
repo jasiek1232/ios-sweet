@@ -320,6 +320,12 @@
     LSBundleClassSystemPlaceholder) - the "placeholders removed" step of ios-flame. Script now: placeholders of the
     moved apps set aside too (undo puts them back), runmigrator run in the background and stopped once the new
     csstore has not grown for 20 s (max 600 s).
+  - **🎉 STOCK APPS WORK (third run + reboot, 2026-11-30 22:00, observed):** placeholders set aside (32), DB set
+    aside, lsd restarted, runmigrator (full entitlements) stopped by hand; no new main csstore before the reboot (only
+    `SystemDataOnly-com.apple.LaunchServices-4035-v2.csstore`, which the old pattern missed). After a reboot all 32
+    apps are on the home screen and open. Script now: '*com.apple.LaunchServices*.csstore' (both files), runmigrator
+    stopped after 90 s, then "reboot". Open: is runmigrator needed at all (lsd seeded by itself after the restart in
+    run 2)? Doing the same offline in sweet-root-tweaks.py for fresh images (move + placeholders + no DB) is untested.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
