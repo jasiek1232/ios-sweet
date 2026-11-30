@@ -312,6 +312,14 @@
     lsd restarted; runmigrator with the 4-key entitlements blocks silently (only "running <LSDatabaseMigrator>",
     lsd ~0.1 s CPU/min, no new csstore); UI frozen meanwhile (no app database). Undo + reboot. Next: sign with the
     wrapper's full set via repository secret RUNMIGRATOR_ENTS_B64 (wifi.yml decodes it, plutil -lint, codesign).
+  - **Second run, full entitlements (os_log via sweet-oslog.sh, 2026-11-30 19:58Z, observed):** lsd DID rebuild:
+    "finished enumerating system content", "Saved system content database", `LSNotificationDatabaseSeedingComplete`
+    ~20 s after the restart; runmigrator then ran its ManagedConfiguration step ("applyRestrictionDictionary
+    complete with result 1") and never returned (no CPU, no log). The 32 apps were registered from their stubs in
+    /System/Library/AppPlaceholders/*.app ("Placeholder detected - Flagging bundle ... incomplete",
+    LSBundleClassSystemPlaceholder) - the "placeholders removed" step of ios-flame. Script now: placeholders of the
+    moved apps set aside too (undo puts them back), runmigrator run in the background and stopped once the new
+    csstore has not grown for 20 s (max 600 s).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
