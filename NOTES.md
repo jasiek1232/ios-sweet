@@ -260,6 +260,17 @@
     7.1 % of a core, wifid 2.9 %, SpringBoard 7.8 % (1-minute sample during bring-up). Next: nettest over en0
     (configd DHCP), pick the network in Settings once (wifid stores the password; ios-flame saw "Unsecured" until
     then), joining another network from Settings (untested on ios-flame too).
+  - **iOS's OWN DHCP ON en0 (2026-11-30 18:00, observed):** at first no IPv4 on en0 (nettest: no route). Cause: the
+    phone's /var/preferences/SystemConfiguration/preferences.plist (192 bytes, dated 1970) has only System +
+    __VERSION__, no NetworkServices/Sets; configd writes that default at its start, early in boot, before en0
+    exists (en0 appears ~30 s later, after wland's HELLO) - moving it aside and rebooting just recreated it empty.
+    Fix (by hand, once): with en0 up (NetworkInterfaces.plist: `en0 6 IEEE80211 0`), `mv preferences.plist
+    preferences.plist.empty` and kill configd (launchd restarts it: pid 35 -> 276) -> new preferences.plist (810
+    bytes) with service 280FDD7D-... on en0; Global/IPv4 PrimaryInterface en0, router + DNS 192.168.11.201, search
+    domain home.local, en0 192.168.11.139/24 from configd's DHCP; nettest dns 64 ms, tcp 66 ms, https 200 (340 ms).
+    Backups on the phone: /var/local/sc-preferences.plist.bak, preferences.plist.pre-wifi / .empty.
+    To check: it stays after a reboot (ios-flame: persists); a fresh image will need the same one-time step
+    (could be done by sweet-root-tweaks.py with a prepared preferences.plist later).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
