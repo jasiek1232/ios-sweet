@@ -2,6 +2,31 @@
 
 ## Agent handoff / active work (2026-10-15, latest)
 
+### >>> AUDIO (branch audio, 2026-11-30): survey, plan, nothing built yet <<<
+- **miami hardware (DT, observed):** ADSP = `qcom,lpass@a400000` PAS id 1, firmware "adsp" (modem partition
+  image/adsp.mdt + .bNN), region `adsp@86700000` 32 MB, SMEM host / GLINK remote pid 2 over SMEM (label "lpass"),
+  IPCC client 3 (mboxes <&ipcc 3 0> GLINK, <&ipcc 3 2> SMP2P), SMP2P items 443 in / 429 out. Audio protocol =
+  **APR** (`qcom,msm-audio-apr` apr_adsp, `qcom,q6core-audio`; Linux q6core/q6afe/q6asm/q6adm), NOT AudioReach.
+  Audio DMA through apps SMMU SID 0xa1 mask 0xf (msm-audio-ion) - needs an identity stream like WLAN's 0x80.
+  Codec: Bolero (va/rx/tx macros, LPASS) + WCD9370 over SoundWire (earpiece path? mics, headset; FSA4480 USB-C
+  switch @0x42). **Speakers: 2x Awinic AW882xx digital smart amps** on I2C SE `i2c@4c90000` (0x34 speaker =
+  sound-channel 0, 0x35 receiver = channel 1), fed by **SECONDARY MI2S** (LPI pins, `qcom,sec-mi2s-gpios`;
+  amp DT aw-rx-port-id 0x1002 = AFE SECONDARY_MI2S_RX) - so the speaker path needs no WCD/SoundWire: ADSP AFE
+  port 0x1002 -> MI2S -> AW882xx. The amps' Awinic DSP topology (aw-rx-topo-id 0x1000ff01) is optional.
+  Same I2C bus: pm8008 PMIC, fsa4480, awinic haptic @0x5a (vibration, later). Fuel gauge (0128) is on SE 0x4c88000.
+- **ios-topaz (MakrSas, SM6225, cloned /home/claude/ios-topaz @e477291):** 0144 ADSP PAS boot + SMP2P + GLINK
+  lpass + QRTR + pd-mapper + **GPR/AudioReach** (in-kernel TopazAudio.cpp), 0145 RPM client + codec bring-up (PRM,
+  SoundWire, WCD937x AUX -> sia8159 analog amp) + test tone, 0146 stream (1 s ring the DSP pulls, /dev/topaz-audio
+  48 kHz s16 stereo, volume ioctl), 0935 /dev/redwood-audio for HackiOS's RedwoodAudio.driver HAL plug-in.
+  Reusable here: the ADSP boot pattern, the /dev ABI + HAL plug-in idea. Not reusable: GPR (we speak APR), their
+  amp (analog sia8159 on WCD AUX vs our I2S AW882xx).
+- **Plan:** (1) gather firmware: image/adsp.* (modem partition backup), dsp partition listing, aw882xx config
+  (aw882xx_acf.bin in /vendor/firmware - vendor is in `super`, not in ~/fw/backup); (2) userland bring-up like
+  wland, reusing phone/wifi's SMEM/SMP2P/GLINK/QRTR/PAS/pd-mapper code: ADSP boot, APR over GLINK
+  "apr_audio_svc", AVCS version query; (3) speaker test tone: amp init over I2C (GENI SE 0x4c90000), AFE port
+  0x1002 (MI2S clocks via AFE), ASM/ADM stream from a buffer (SMMU SID 0xa1 identity); (4) iOS: /dev ring +
+  RedwoodAudio-style HAL plug-in or kernel IOAudio; (5) WCD9370/SoundWire for earpiece, mics, headset.
+
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
   (no privilege drop: Darwin lacks setresgid), dash 0.5.12 (`ac_cv_func_strchrnul=no`: strchrnul is iOS 18.4+, weak-linked
