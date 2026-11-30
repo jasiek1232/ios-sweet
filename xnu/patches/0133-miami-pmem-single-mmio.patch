@@ -1,0 +1,47 @@
+diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
+index aaeca00..fee3d50 100644
+--- a/bsd/dev/sweet_pmem.c
++++ b/bsd/dev/sweet_pmem.c
+@@ -123,6 +123,27 @@ pm_io(uint64_t pa)
+ 	return pm_map[i].va ? (volatile uint32_t *)(pm_map[i].va + (pa - win)) : NULL;
+ }
+ 
++/*
++ * One 32-bit MMIO access as a plain `ldr wN, [xM]` / `str wN, [xM]`, as Linux's readl/writel do. On miami the
++ * hypervisor (QHEE) traps HLOS accesses to some blocks (the apps SMMU at 0x0c600000) and emulates them from the
++ * abort syndrome, which it only has (ESR ISV = 1) for a single load/store without writeback. The C loop compiled to
++ * post-indexed or paired accesses (ISV = 0): the hypervisor cannot emulate those and the CPU stalls in the faulting
++ * read forever (wland smmu-show, log119 and log122: no output, thread stuck in state R, no kernel message).
++ */
++static inline uint32_t
++pm_mmio_rd32(volatile uint32_t *a)
++{
++	uint32_t v;
++	__asm__ volatile ("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
++	return v;
++}
++
++static inline void
++pm_mmio_wr32(volatile uint32_t *a, uint32_t v)
++{
++	__asm__ volatile ("str %w0, [%1]" : : "rZ"(v), "r"(a) : "memory");
++}
++
+ static int
+ pm_rw(struct uio *uio, bool write)
+ {
+@@ -152,12 +173,12 @@ pm_rw(struct uio *uio, bool write)
+ 			err = uiomove((caddr_t)pm_bounce, (int)n, uio);
+ 			__asm__ volatile ("dmb oshst" ::: "memory");
+ 			for (unsigned i = 0; !err && i < n / 4; i++) {
+-				r[i] = pm_bounce[i];
++				pm_mmio_wr32(r + i, pm_bounce[i]);
+ 			}
+ 			__asm__ volatile ("dsb osh" ::: "memory");
+ 		} else {
+ 			for (unsigned i = 0; i < n / 4; i++) {
+-				pm_bounce[i] = r[i];
++				pm_bounce[i] = pm_mmio_rd32(r + i);
+ 			}
+ 			__asm__ volatile ("dmb oshld" ::: "memory");
+ 			err = uiomove((caddr_t)pm_bounce, (int)n, uio);

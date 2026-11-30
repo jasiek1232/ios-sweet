@@ -1,0 +1,57 @@
+--- a/bsd/dev/sweet_pmem.c
++++ b/bsd/dev/sweet_pmem.c
+@@ -16,6 +16,9 @@
+  *   ioctl PMEM_FREE    {pa}
+  *   ioctl PMEM_SMC     x0..x7 in, x0..x3 out (SMCCC; e.g. SCM PAS calls)
+  *   ioctl PMEM_LIST    allocation table, for tools that lost their state
++ *   ioctl PMEM_RPM     {set, type, id, key, value} -> rc: one RPM-SMD key/value request through the kernel's
++ *                      RPM channel (sweet_rpm_write, 0121). miami (0132): the WCN3990 rails are RPM regulators
++ *                      (ldoa / ldoe / smpa), voted by userland wland as Linux icnss does.
+  *
+  * Userland side: work/userland/gpu/pmem.h (same structs and numbers).
+  *
+@@ -46,6 +49,7 @@
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+ extern void _disable_preemption(void);
+ extern void _enable_preemption(void);
++extern int sweet_rpm_write(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
+ void sweet_pmem_init(void);
+ 
+ struct pmem_alloc {
+@@ -68,6 +72,15 @@
+ #define PMEM_FREE       _IOW('P', 2, uint64_t)
+ #define PMEM_SMC        _IOWR('P', 3, struct pmem_smc)
+ #define PMEM_LIST       _IOR('P', 4, struct pmem_list)
++struct pmem_rpm {
++	uint32_t set;           /* 0 = active, 1 = sleep */
++	uint32_t type;          /* resource type, little-endian four characters ("ldoa" = 0x616f646c) */
++	uint32_t id;            /* resource number (DT qcom,resource-id) */
++	uint32_t key;           /* "swen" enable, "uv" microvolts, "ma" milliamps, ... */
++	uint32_t value;
++	int32_t rc;             /* out: the RPM's answer (0 = ok) or an errno */
++};
++#define PMEM_RPM        _IOWR('P', 6, struct pmem_rpm)  /* 5 = ios-flame's PMEM_RPMH (SM8150), not here */
+ 
+ #define PMEM_MAPS       16              /* 2 MB device windows, round robin */
+ #define PMEM_WIN        0x200000ULL
+@@ -296,6 +309,20 @@
+ 	case PMEM_SMC:
+ 		pm_smc((struct pmem_smc *)data);
+ 		break;
++	case PMEM_RPM: {
++		struct pmem_rpm *r = (struct pmem_rpm *)data;
++		char t[5], k[5];
++		for (int i = 0; i < 4; i++) {
++			char c = (char)(r->type >> (8 * i)), d = (char)(r->key >> (8 * i));
++			t[i] = (c >= 32 && c < 127) ? c : '.';
++			k[i] = (d >= 32 && d < 127) ? d : '.';
++		}
++		t[4] = k[4] = 0;
++		r->rc = sweet_rpm_write(r->set, r->type, r->id, r->key, r->value);
++		printf("SWEET PMEM: rpm %s%u %s = %u (set %u, pid %d) -> %d\n", t, r->id, k, r->value, r->set,
++		    proc_selfpid(), r->rc);
++		break;
++	}
+ 	case PMEM_LIST: {
+ 		struct pmem_list *l = (struct pmem_list *)data;
+ 		bzero(l, sizeof(*l));

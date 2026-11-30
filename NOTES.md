@@ -67,6 +67,179 @@
   libsystem_kernel addresses (syscall return). Guess (unverified): mediaserverd retries a Mach lookup of a service
   we turned off (bluetoothd / locationd) in a tight loop, and launchd answers each one. Next: spindump of
   mediaserverd + its os_log (sweet-oslog.sh).
+- **WIFI (branch `wifi`, started 2026-11-29 ~19:40).** Plan: port ios-flame's userland Wi-Fi (phone/wifi: wland =
+  modem boot over TZ PAS, GLINK/QRTR to the modem, rmtfs/pd-mapper/tftp services, WLFW QMI, ath10k-snoc copy
+  engines + HTC/WMI/HTT, WPA2) and its kernel en0/Apple80211 side (ios-flame 0123). Same chip and design as the
+  Pixel 4 (WCN3990 on icnss, firmware on the modem DSP) - observed in miami.dts: `qcom,icnss@C800000` (membase
+  0x0c800000 size 0x800000, 12 SPI interrupts 0x166-0x171, iommus <0x87 0x80 0x1> = SID 0x80, MSA fixed region
+  0x86500000 2 MB), `bt_wcn3990`, `qcom,mss@06000000` pas-id 4, reserved mpss_wlan 0x8b800000 (256 MB), IPCC at
+  0x208000 (not APCS IPC), RPM (not RPMh/AOSS). ios-flame hard-codes SM8150: WCSS 0x18800000, APCS IPC 0x17c0000c,
+  SMMU 0x15000000 SID 0x640, MPSS 0x8dc00000, MSA 0x8bc00000, QMP 0x0c300000, TCSR mutex 0x1f40000, DMA pool
+  0xE0000000 - all to be redone for SM6375.
+  - Firmware (observed, modem_b = active slot `_b`): image/ has wlanmdsp.mbn, modem.mdt (+ .bNN), modemuw.jsn,
+    modemr.jsn, bdwlan.bin and `bdwlan_miami_ipa.bin` (board file named for this phone), many bdwlan.bXX for
+    other boards. Jan keeps them in ~/fw/wifi on the VM (never in git).
+  - Backups (observed, 2026-11-29): ~/fw/backup on Jan's VM, sha256-checked against the phone: modem_a/b, fsg_a/b,
+    bluetooth_a/b, dsp_a/b, modemst1, modemst2, fsc, persist, prodpersist (+ SHA256SUMS). rmtfs must serve COPIES
+    of modemst1/2/fsg/fsc, never the partitions.
+  - **0131** (offline, not booted): /dev/pmem from ios-flame 0094 (sweet_pmem.c unchanged: pread/pwrite by
+    physical address, PMEM_ALLOC contiguous memory, PMEM_SMC for TZ calls; root 0600; sweetpmem=0 off). Their 0094
+    also touched sweet_files.c (not in this tree) and a sweet_ufs.c line we do not have, so 0131 is our own diff.
+    **Booted (log115, observed):** `SWEET PMEM: /dev/pmem ready (major 19)`, node crw------- root wheel 19,0.
+    The phone's toybox has no dd, so nothing could read it from the shell yet.
+  - phone/wifi = ios-flame's phone/wifi imported unchanged (commit "import ios-flame phone/wifi"), so the port is
+    a diff on top; not built. New phone/wifi/pmemtool.c (`pmem r ADDR [N]`, `pmem w ADDR V`, `pmem list`) built by
+    the new workflow wifi.yml (artifact wifi-userland: bin/pmem; scp to /private/var/local/bin/pmem).
+    **pmem works (observed 21:19):** `pmem r 0x44110a0 4` -> 0020016b 0060017a 00a0017a 00e0017a (TSENS0 s0-s3,
+    valid, 36.3 / 37.8 C). NOTE: wifi.yml had to be added to main as well before `gh workflow run` found it.
+  - Modem plumbing (miami.dts, observed): qcom,mss@06000000 pil-tz-generic pas-id 4, memory-region mpss_wlan
+    0x8b800000 (256 MB), xo + vdd_cx (pmr735a_s2_level RPM-SMD, init level 0x180, proxy-consumer = already held),
+    wdog SPI 0x133, smp2p-in bits 0-3/7 (err-fatal, proxy-unvote, err-ready, stop-ack, shutdown-ack), smp2p-out
+    "master-kernel" bit 0 = force-stop. GLINK modem edge "mpss": transport smem, IPCC client 2 signal 0
+    (mboxes <ipcc 2 0>), channels IPCRTR (QRTR), DS, glink_ssr. SMP2P modem: smem items 435 (in) / 428 (out), IPCC
+    client 2 signal 2. IPCC at 0x208000 (SPI 0x14e). SMEM 0x80900000 2 MB, TCSR mutex syscon 0x340000 (lock 3).
+    No AOSS QMP on this SoC (ios-flame's qmp step does not apply).
+  - First port diff: smem.h SMEM_BASE 0x80900000, smem.c TCSR_MUTEX 0x340000. New phone/wifi/wlprobe.c (read-only:
+    smem_dump/smem_list, SMP2P 435/428, GLINK items 478-480; no alloc, no lock, no MMIO).
+    **wlprobe (observed 21:26):** "$TOC" found, 4 partitions: 0-2 (adsp) at 80a8f000, 0-5 (cdsp) at 80a6f000, 0-1
+    (modem) at 809dd000 size 7c000, global at 80901000. Items 478 + 479 (apps-side GLINK descriptor + tx fifo
+    16 KB) already exist in all three DSP partitions, 480 (remote's fifo) does not; SMP2P 435/428 absent. Reading:
+    the modem has not run; the 478/479 are most likely left by the Android recovery kernel (SMEM survives a warm
+    reboot) - unverified. ios-flame's glink init reuses items and resets the indices.
+  - RAM: XNU allocates only in the high bank (mkadt --highmem: 0x180000000 + 3 GB); driver DMA seen at 0x18xxxxxxx,
+    FB 0x85200000, zap 0x8aa1a000. The low bank above mpss_wlan (0x9b800000-0xbbb00000) is unused on this port:
+    candidate for the WLAN DMA pool that must sit below 4 GB (ios-flame used 0xE0000000).
+  - **wland port step 1 (offline):** phone/wifi/miami.h (IPCC send = 0x208000 + 0x0c, (client 2 << 16) | signal:
+    GLINK 0, SMP2P 2; modem region 0x8b800000 + 256 MB). wland.c kick()/glink.c/link.c doorbells -> IPCC;
+    boot_modem: MPSS region, no RPMh votes (CX = RPM proxy-held), no AOP load_state (no AOSS), creates the SMP2P
+    outbound item first. main() refuses every command except smem smp2p items item smp2p-init boot shutdown
+    (the rest still has SM8150 addresses). All wifi sources pass clang -Wall -Wextra for iOS 16 (SDK 18.5).
+  - **smp2p-init (observed 21:34):** item 428 allocated at 809e1070 ($SMP v1, pids 0->1, 1 entry), IPCC write OK.
+  - **🎉 MODEM BOOTS ON iOS (observed 2026-11-29 21:36, `wland boot`):** init image (9500 B metadata at 18a8d4000)
+    -> 0/0, mem setup 8b800000+10000000 -> 0/0, 87164406 B of segments, auth and reset -> 0/0 (SMC resumed 11 and
+    176 times, both final 0); smp2p state 6 (ready + handover) after 100 ms; the modem created SMP2P 435
+    (809e51e8) and GLINK fifo 480 (809e11d8). No rail votes needed for this. Phone stayed up.
+  - **Port step 2 (offline):** rmtfs buffer 0x280000 (DT qcom,rmtfs_sharedmem) assigned to HLOS + MSS + NAV
+    (qcom,vm-nav-path; VMID_NAV 0x2b); WLFW MSA = 0x86500000 + 2 MB (icnss fixed region); BDF
+    bdwlan_miami_ipa.bin then bdwlan.bin; `net` allowed but stops after WLFW (radio.c still SM8150). pd-mapper's
+    table is still ios-flame's (instance 180 for root_pd / wlan_pd) - to check against miami's modemuw/modemr.jsn.
+  - **net run 1 (log117 / wland-net1, observed 21:4x):** boot again 0/0 + ready; GLINK VERSION/OPEN (glink_ssr,
+    IPCRTR, SSM_RTR_MODEM_APPS), QRTR up; modem servers 0x42 inst 0xb401 and 0x2b inst 0x1202; rmtfs hyp_assign
+    1895d5000+280000 to 3 VMs -> 0; modem opened modem_fs1/fs2, alloc 2621440, read sectors 1+1 of modemst1 and
+    modemst2; pd-mapper answered "tms/pdr_enabled" and "tms/pddump_disabled" with 0 domains. Then a silent reset
+    (no panic in the log, last line the rmtfs alloc). Guess (unverified): the modem's iovec addresses are 32-bit, so
+    0x1895d5000 became 0x895d5000 = CDSP carve-out -> XPU violation. Fix: rmtfs buffer fixed at 0xa0001000 in a
+    "low pool" 0xa0000000 + 32 MB (miami.h), free low RAM being 0x9b800000 .. 0xaefa1800 (fixed TZ/watchdog/ramoops
+    regions 0xaefa1800 .. 0xaf0bf800). miami jsn files match ios-flame's table plus tms/pdr_enabled in root_pd
+    (added); both instance 180.
+  - **🎉 WLAN FIRMWARE IN MISSION MODE (net run 2, observed 2026-11-29 ~22:00, wland-net2):** no reset with the
+    rmtfs buffer at a0001000 (hyp_assign a0001000+280000 to 3 VMs -> 0) - consistent with the 32-bit-address
+    explanation. rmtfs: opens fs1/fs2, alloc 2621440, reads modemst1 2+5118, later writes modemst2 0+5120 (the
+    copies on the phone). pd-mapper: tms/pdr_enabled -> 1, kernel/elf_loader -> 1. tftp: modem wrote/read its
+    /readwrite/* files, read wlanmdsp.mbn from "/readonly/firmware/image/" (3886 blocks) after trying
+    /readonly/vendor/firmware_mnt/image and /readonly/vendor/firmware. Many modem QMI services registered (0x2b,
+    0x42, 0x33, 0x15 ...). WLFW (0x45) at 0:b4: MSA region 0 86500000+10000 (secure), region 1 86510000+1f0000,
+    both hyp_assign -> -2 = already assigned (handled); chip 0x150 family 0x4002 board 0 soc 0x400e0000 fw
+    0x332881f5 "WLAN.HL.3.3.2-00501-QCAHLSWMTPLZ-1.48505.7"; BDF bdwlan_miami_ipa.bin 26328 B in 5 segments
+    accepted; mac -> 0, cal report -> 0; FW READY; wlan config sent, mission mode on. Phone stayed up 3 min.
+    No rail votes were made (WCN3990 rails not voted; unknown whether RF works without them).
+  - **Radio port, facts for the next step (miami.dts):** WCSS membase 0x0c800000 (sm8150 0x18800000; ios-flame's CE
+    / shadow offsets are relative to it), apps SMMU qcom,qsmmu-v500 at 0x0c600000 (sm8150 0x15000000), WLAN stream
+    iommus <0x87 0x80 0x1> = SID 0x80 mask 0x1 (sm8150 0x640), CE IRQs SPI 0x166-0x171 (ios-flame polls), DMA pool
+    -> low pool 0xa0400000 (must be < 4 GB). WCN3990 rails are RPM-SMD (no RPMh here): vdd-cx-mx = ldoe2
+    (pmr735a_l2, icnss config 640000 uV), vdd-1.8-xo = ldoa16 (pm6125_l16, 1.62 V), vdd-1.3-rfa = ldoa2
+    (pm6125_l2, 1.17 V), vdd-3.3-ch1 = ldoa21 (pm6125_l21, 3.0-3.3 V), vdd-3.3-ch0 = ldoa23 (pm6125_l23, 3.0-3.3 V),
+    vdd-smps = smpa5 (pm6125_s5). The kernel has sweet_rpm_write(set, type, id, key, value) (0121): a /dev/pmem
+    PMEM_RPM ioctl would let wland vote them (keys swen / uv / ma).
+  - **Radio port step (offline, not booted):** kernel **0132** = /dev/pmem PMEM_RPM ioctl (_IOWR 'P' 6: set, type,
+    id, key, value -> rc) -> sweet_rpm_write, logged as `SWEET PMEM: rpm ldoa16 uv = ...`. wland: pm_rpm();
+    wlan_power() = for each rail "uv" then "swen" 1 in sets 0 and 1: ldoe2 640000, ldoa16 1800000, ldoa2 1304000,
+    ldoa23 3000000, ldoa21 3000000, smpa5 984000 (no RF clock vote: no clock named in icnss / bt_wcn3990).
+    radio.c: WLAN_PA 0x0c800000, SMMU 0x0c600000, SID 0x80, DMA pool 0xa0400000 + 16 MB (low pool). New
+    `wland smmu-show` = smmu_wlan_identity with smmu_dry (reads only). Allowed now: smem smp2p items item
+    smp2p-init boot shutdown net wlan-power smmu smmu-show up. Our miami USB driver never programs the apps SMMU,
+    so whether HLOS may write SMR/S2CR here (hypervisor at 0x80000000) is unknown - hence smmu-show first.
+  - **Radio step booted (miami-boot-wifi2.img, log119/120, 2026-11-29 ~22:50, observed):** `wland wlan-power`: all
+    12 RPM votes (6 rails x sets 0/1) return 0/0 (uv rc / swen rc). `wland smmu-show` STALLS: no output at all
+    (stdout unbuffered, so the very first read of 0x0c600020/24/00 never returned), wland stays in state R after
+    Ctrl-C, no kernel message, rest of the phone fine (SMP); /dev/pmem's global mutex stays held, so every later
+    pmem user would block -> reboot. Guess (unconfirmed): the hypervisor / an XPU owns the apps SMMU register space
+    (DT: qcom,qsmmu-v500, qcom,skip-init, bus vote bimc 0 -> system_noc 0x240 active-only; system NOC is clocked,
+    USB works through it). Do NOT run `wland smmu` / `smmu-show` / plain `up` again. New: `WLAND_NO_SMMU=1 wland
+    net N` marks the stream done without touching the SMMU (copy engines get physical addresses; only works if SID
+    0x80 bypasses; else the SMMU blocks the DMA and HTC times out). Next test: `wland boot`, then
+    `WLAND_NO_SMMU=1 wland net 180`.
+  - **WLAND_NO_SMMU run (wland-net3, log120, 2026-11-29 ~23:00, observed):** modem boot, rmtfs, tftp
+    (wlanmdsp.mbn 3886 blocks), WLFW: MSA regions already assigned (hyp_assign -2, fine), BDF bdwlan_miami_ipa.bin
+    sent, FW READY, mission mode; `radio: ce: host memory a0400000..a04a5000`, then a silent reset (no panic, kernel
+    log just stops). Not known which step: the first CE register access (wrapper RRI write 0x0ca4c004), the ring
+    programming, or the copy engines' DMA (RRI updates to 0xa04xxxxx) through an SMMU that blocks SID 0x80.
+    Upstream sm6375.dtsi: wifi@c800000 qcom,wcn3990-wifi, no clocks, iommus <&apps_smmu 0x80 0x1>; its apps_smmu is
+    a plain arm,mmu-500 (Linux programs it) with power-domains = HLOS1_VOTE_MM_SNOC_MMU_TBU_RT/NRT_GDSC +
+    HLOS1_VOTE_TURING_MMU_TBU0_GDSC - so HLOS CAN reach the SMMU, maybe only with those TBU GDSC votes on (guess;
+    would explain the smmu-show stall). Downstream icnss: smmu_iova_ipa 0xb0000000+64K, iova pool 0xa0000000+256M.
+    New: `WLAND_CE_TRACE=1|2` prints each CE register access before doing it (+50 ms), 2 stops after ring setup.
+  - **CE trace run (wland-net4, log121, 2026-11-30, observed):** every CE register read/write of the ring setup
+    works (CTRL1 reads 0x00080800, ring bases a04xxxxx written). The reset comes right after the rx buffers are
+    posted: last line `wr 00ca42040 <- 00000020` (CE2 DR_WR_IDX); CE1's post (0x0ca41040 <- 0x20) was ~150 ms
+    earlier, the CE5 line never printed. So: register access fine, the copy engines' first DMA (descriptor fetch /
+    RRI write-back to 0xa04xxxxx through the apps SMMU, SID 0x80 unprogrammed) resets the SoC (guess: SMMU fault or
+    a stale translation that hits an XPU). The SMMU has to be programmed -> make its registers reachable first:
+    downstream TBU GDSC votes (GCC voter registers, Linux gdsc.c VOTABLE: clear bit 0 SW_COLLAPSE):
+    0x147d074 hlos1_vote_mm_snoc_mmu_tbu_rt, 0x147d078 _nrt, 0x147d060 turing_mmu_tbu1, 0x147d07c turing_mmu_tbu0
+    (upstream sm6375 apps_smmu power-domains = rt, nrt, turing tbu0). Next: read them, vote them on, smmu-show.
+  - **GDSC votes + smmu-show (wl-gdsc, log122, 2026-11-30 16:05, observed):** before: 0x147d060 = 00000001,
+    0x147d074/78/7c = 80000001 (bit 0 SW_COLLAPSE set); after clearing bit 0 all read back with bit 0 clear. smmu-show
+    STILL stalls the same way (no output, phone stays up). So not a power problem.
+    **Cause found (offline, confirmed in the compiler output, not yet on the phone):** /dev/pmem's MMIO loop
+    `pm_bounce[i] = r[i]` compiles to a POST-INDEXED load `ldr w10, [x0], #4` (clang -O2 arm64). A hypervisor that
+    traps an HLOS access (QHEE emulating the apps SMMU) needs ESR.ISV = 1 to emulate it, which a load/store with
+    writeback (or LDP) does not give: it cannot emulate, the CPU retries forever = the stall. The CE registers are not
+    trapped, so they worked with the same loop. Linux's readl/writel are plain `ldr wN, [xM]` asm for this reason.
+    Patch **0133** (`0133-miami-pmem-single-mmio.patch`): pm_mmio_rd32/wr32 inline asm (`ldr %w0, [%1]`,
+    `str %w0, [%1]`), now `ldr w10, [x0]`. Needs a kernel build + new boot image; then smmu-show again.
+  - **0133 WORKS (miami-boot-wifi3.img, log123, 2026-11-30 16:20, observed):** `wland smmu-show` answers at once:
+    `sCR0 00230406 ID0 4c017e35 ID1 50000030: 53 SMRs, 48 context banks, page 0x1000 x 64`; no SMR matches WLAN
+    0x80/0x1; first free SMR 5; would use CB4 (SCTLR 2feb6306, M = 0, CBAR 0). sCR0 bit 10 USFCFG = 1: unmatched
+    streams FAULT - consistent with the reset at the first CE DMA (unconfirmed that the fault is what resets).
+    GDSC voter regs at boot: 0x147d060 = 1, 0x147d064..6c = 0x80000000, 0x147d070..7c = 0x80000001 (not needed).
+    Next: `wland smmu` (writes SMR5/S2CR5 -> CB4, M = 0), then `WLAND_CE_TRACE=1 wland up 180` (one process: smmu
+    check sets smmu_done, rails, modem, net; plain `net` in a new process does not know the SMMU is set).
+  - **🎉 FIRST WI-FI SCAN (wland-up1, log123, 2026-11-30 16:27, observed):** `wland smmu`: `WLAN 0x80/0x1 -> CB4
+    via SMR5: SMR 80010080 S2CR 00000004 SCTLR 000000e0 CBAR 0001f000 -> ok`. Then `WLAND_CE_TRACE=1 wland up 180`:
+    copy engines, HTC, WMI, passive scans; dozens of real access points heard on 2.4 GHz ch 1-13 and 5 GHz ch 36/40/
+    48/100, RSSI -60..-97 dBm, WPA2/WPA3/open decoded; no reset, no SMMU trouble. Chain that works on miami:
+    kernel 0133 (single ldr/str MMIO) -> wland smmu (identity stream) -> wlan-power (RPM) -> modem PAS boot ->
+    rmtfs/pd-mapper/tftp -> WLFW mission mode -> radio (ath10k-snoc CE/HTC/WMI). Not yet tried: join (wlan.conf
+    ssid=/psk= in /var/local/wlan.conf), DHCP over utun (ipnet.c; netsvc from ios-flame phone/tools is NOT in this
+    repo, so no configd/default route yet - ping the router directly), /dev/wlan bridge (kernel 0123 not ported).
+  - **🎉 JOINED + DHCP (wland-join1, log124, 2026-11-30 16:36, observed):** wlan.conf (ssid/psk) -> `wpa: crypto
+    self-test ok`, auth status 0, assoc status 0 aid 26, 4-way handshake, `*** WPA2 keys installed (group key yes) ***`,
+    `*** joined ***` (2462 MHz, -60 dBm), ipnet utun3, DHCP DISCOVER x2 -> OFFER -> ACK 192.168.11.139/24 router and
+    DNS 192.168.11.201, lease 7200 s; `netsvc -> No such file or directory` (not installed); rx keeps flowing (678
+    frames to the IP side in 180 s), tx 5 sent / 1 failed. Phone has no ifconfig/ping (toybox only).
+    Now in this branch: ios-flame's `netsvc` (+ netsvc-ents.plist, SCDynamicStore write access) and `nettest`
+    in phone/wifi, built by wifi.yml -> with netsvc in /var/local/bin, wland publishes the lease to configd
+    (default route + DNS) and `nettest` checks DNS / TCP / HTTPS.
+  - **🎉🎉 INTERNET OVER WI-FI (wland-join2, log125, 2026-11-30 16:51, observed):** `netsvc: publish utun3 -> ok`
+    (Global/IPv4 + DNS now via utun3); `nettest`: dns apple.com 17.253.144.10 (38 ms), tcp :80 connected (75 ms),
+    https HTTP 200 "Success" (875 ms). **Safari loads google.com.** Windows PC on the LAN pings 192.168.11.139 (17-478
+    ms). radio stats after ~150 s: tx 15471 sent / 1 failed, rx 34383 frames to the IP side, no CE ring full.
+    How to run (by hand, each phone boot): `wland smmu`, then `wland up 0` (wlan.conf in /var/local, netsvc and
+    wland in /var/local/bin). Open: start it at boot (launchd job), Settings -> Wi-Fi (kernel en0/Apple80211, ios-flame
+    0123 + wifid), merge `wifi` to main.
+  - **Wi-Fi at boot (offline, not booted yet):** `wland auto` enabled on miami (ios-flame's boot mode: `up 0` once per
+    boot - SMMU stream, rails, modem, join, DHCP, netsvc - stamp /var/local/wland.boot, log /var/local/wland.log +
+    .prev, lifts its own jetsam limit to 2048 MB; off with /var/local/wland.off or boot-arg sweetwifi=0).
+    `tools/sweet-launchd.py wland add|remove` puts the launchd job org.sweet.wland (RunAtLoad, root, no KeepAlive)
+    into the phone's /System/Library/xpc/launchd.plist over SSH (tested against a fake plist only). NEEDS kernel 0133:
+    with an older kernel the SMMU read stalls a CPU at boot and holds /dev/pmem (touch /var/local/wland.off first if
+    booting an older image).
+  - **WI-FI AT BOOT WORKS (wland-auto1, log126, 2026-11-30 17:20, observed):** after `sweet-launchd.py wland add`
+    and a reboot into miami-boot-wifi3.img, with nothing run by hand: `wland auto: ... memory limit 2048 MB -> 0`,
+    SMMU stream ok, joined at ~37 s of wland's clock, DHCP ACK at ~39 s, `netsvc: publish utun3 -> ok`; nettest:
+    dns 43 ms, tcp 63 ms, https HTTP 200 (582 ms). Safari: the page loads and shows as secure, but its content does
+    not render (left for later: WebContent / rendering, not the network).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
