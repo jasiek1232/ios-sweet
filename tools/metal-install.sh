@@ -204,13 +204,46 @@ if [[ -n ${SSH_PKG:-} ]]; then
 	ls -la "$sshd" | head -20
 fi
 
+# Wi-Fi (branch wifi; kernel 0133/0134 and an ADT made with tools/mkadt.py --wlan):
+#   configd's preferences.plist gets a Wi-Fi service for en0 if it has none (always; sweet-root-tweaks.py network step)
+#   optional: WIFI_PKG=wifi-userland.tar.gz   (artifact of the workflow "wifi") -> /private/var/local/bin/{wland,netsvc,...}
+#             and the boot job org.sweet.wland (wland auto; WLAND_JOB=0 leaves it out)
+#   optional: WIFI_FW=DIR   a folder laid out like the phone's /var/local/fw (modem/ with the modem + WLAN firmware and
+#             bdwlan_miami_ipa.bin, rmtfs/ with COPIES of this phone's modemst1/2, fsg, fsc as .img, rw/) - your own
+#             files, kept out of git (e.g. ~/fw on the VM); copied as is
+#   optional: WLAN_CONF=FILE   ssid=/psk= lines -> /private/var/local/wlan.conf (root, 0600): wland's join before wifid has
+#             the network (or instead of it)
+echo "== wifi"
+python3 "$here/sweet-root-tweaks.py" --only network "$mnt"
+if [[ -n ${WIFI_PKG:-} ]]; then
+	wstage=$(mktemp -d)
+	tar -xzf "$WIFI_PKG" -C "$wstage"
+	[[ -s $wstage/bin/wland ]] || { echo "$WIFI_PKG has no bin/wland" >&2; exit 1; }
+	install -d -o 0 -g 0 -m 755 "$mnt/private/var/local/bin"
+	for f in "$wstage"/bin/*; do install -o 0 -g 0 -m 755 "$f" "$mnt/private/var/local/bin/"; echo "wifi: ${f##*/}"; done
+	rm -rf "$wstage"
+fi
+if [[ -n ${WIFI_FW:-} ]]; then
+	[[ -d $WIFI_FW/modem && -d $WIFI_FW/rmtfs ]] || { echo "WIFI_FW=$WIFI_FW needs modem/ and rmtfs/" >&2; exit 1; }
+	install -d -o 0 -g 0 -m 755 "$mnt/private/var/local/fw"
+	cp -a "$WIFI_FW"/. "$mnt/private/var/local/fw/"
+	install -d -o 0 -g 0 -m 755 "$mnt/private/var/local/fw/rw"
+	chown -R 0:0 "$mnt/private/var/local/fw"
+	echo "wifi: firmware $(find "$mnt/private/var/local/fw/modem" -type f | wc -l) files, rmtfs: $(ls "$mnt/private/var/local/fw/rmtfs" | tr '\n' ' ')"
+fi
+if [[ -n ${WLAN_CONF:-} ]]; then
+	install -o 0 -g 0 -m 600 "$WLAN_CONF" "$mnt/private/var/local/wlan.conf"
+	echo "wifi: wlan.conf for '$(sed -n 's/^ssid=//p' "$WLAN_CONF")'"
+fi
+export WLAND_JOB=${WLAND_JOB-1}
+
 # launchd jobs to turn off (labels; see tools/sweet-launchd.py list). Default: the ones that hang apps here
 # (no modem, Bluetooth, GPS/Wi-Fi or FairPlay hardware). JOBS_OFF= (empty) keeps all of them.
 # lskdd and nanotimekitcompaniond (no paired watch): launchd relaunched them ~57 and ~7 times a minute (log106).
 JOBS_OFF=${JOBS_OFF-com.apple.voicemail.vmd com.apple.bluetoothd com.apple.locationd com.apple.fairplayd.H2 com.apple.lskdd com.apple.nanotimekitcompaniond}
 export JOBS_OFF
 echo "== launchd job"
-M2V="$mnt/private/var/local/metal2/m2vtest" python3 - "$mnt/System/Library/xpc/launchd.plist" <<'PY'
+MNT="$mnt" M2V="$mnt/private/var/local/metal2/m2vtest" python3 - "$mnt/System/Library/xpc/launchd.plist" <<'PY'
 import os, plistlib, sys
 path = sys.argv[1]
 st = os.stat(path)
@@ -256,6 +289,20 @@ if os.path.exists(os.path.join(os.path.dirname(os.path.dirname(os.environ['M2V']
         'StandardErrorPath': '/dev/console',
     }
     print('org.sweet.dropbear added (ssh root@192.168.7.2)')
+# Wi-Fi at boot (same job as tools/sweet-launchd.py wland add): only with wland in the image
+wkey = '/System/Library/LaunchDaemons/org.sweet.wland.plist'
+if os.environ.get('WLAND_JOB') == '1' and os.path.exists(os.path.join(os.environ['MNT'], 'private/var/local/bin/wland')):
+    plist['LaunchDaemons'][wkey] = {
+        'Label': 'org.sweet.wland',
+        'ProgramArguments': ['/private/var/local/bin/wland', 'auto'],
+        'RunAtLoad': True,
+        'UserName': 'root',
+        'StandardOutPath': '/dev/console',
+        'StandardErrorPath': '/dev/console',
+    }
+    print('org.sweet.wland added (Wi-Fi at boot; log /var/local/wland.log)')
+elif os.environ.get('WLAND_JOB') == '0' and plist['LaunchDaemons'].pop(wkey, None) is not None:
+    print('org.sweet.wland removed (WLAND_JOB=0)')
 # JOBS_OFF: Apple daemons that cannot work on this hardware and make their clients wait forever (same marking
 # as tools/sweet-launchd.py off, so `sweet-launchd.py on LABEL` undoes it on the phone)
 want = os.environ.get('JOBS_OFF', '').split()

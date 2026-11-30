@@ -288,6 +288,13 @@
     ("Authentication error" in state 4, ~3 s) - most likely a mistyped password (unconfirmed); the second try
     joined in ~0.2 s. This is the path ios-flame never tested (ASSOCIATE -> sta_join -> FW_JOIN -> radio_join with
     the PMK).
+  - **Fresh install without hand steps (offline, not run on an image yet):** `tools/sweet-root-tweaks.py` step
+    **network** (also alone: `--only network ROOT`) writes configd's preferences.plist with a Wi-Fi service for en0
+    (DHCP; same keys as configd wrote on the phone, fresh UUIDs; System/__VERSION__ kept) only when it has no
+    NetworkServices (tested on a fake root: adds once, then "left alone"). `tools/metal-install.sh` runs that step
+    always, plus optional WIFI_PKG (wifi-userland -> /private/var/local/bin, boot job org.sweet.wland unless
+    WLAND_JOB=0), WIFI_FW=DIR (a copy of the phone's /var/local/fw: modem/, rmtfs/, rw/ - kept out of git) and
+    WLAN_CONF=FILE (-> /private/var/local/wlan.conf, 0600). Boot image: ADT from `mkadt.py --highmem --wlan`.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

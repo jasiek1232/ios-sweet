@@ -29,8 +29,14 @@ screen (image versions v8-v14 in NOTES.md):
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
+  network         configd's preferences.plist gets a Wi-Fi service for en0 (only
+                  when it has no network services): configd writes its default at
+                  its start, before en0 exists (wland makes it ~30 s later), so
+                  without this it never runs DHCP on Wi-Fi (NOTES.md, 2026-11-30)
+
+  sudo sweet-root-tweaks.py --only network MOUNTED_ROOT   just that step (metal-install.sh)
 """
-import glob, os, plistlib, shutil, sys
+import glob, os, plistlib, shutil, sys, uuid
 
 BUILD, VERSION = '20H392', '16.7.16'
 MOBILE = 501
@@ -131,14 +137,59 @@ def audio(root):
         print('StartRecorderServer off', os.path.relpath(conf, root))
 
 
+def network(root):
+    """A Wi-Fi service for en0 in configd's preferences, as configd itself writes it when en0 exists at its start
+    (copied from the phone, 2026-11-30); its System/__VERSION__ keys are kept."""
+    d = os.path.join(root, 'private/var/preferences/SystemConfiguration')
+    path = os.path.join(d, 'preferences.plist')
+    data = load(path) if os.path.exists(path) else {}
+    if data.get('NetworkServices'):
+        print('network: preferences.plist already has', len(data['NetworkServices']), 'service(s), left alone')
+        return
+    svc, nset = str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()
+    data.update({
+        'CurrentSet': '/Sets/' + nset,
+        'Model': 'D22AP',
+        'NetworkServices': {svc: {
+            'DNS': {},
+            'IPv4': {'ConfigMethod': 'DHCP'},
+            'IPv6': {'ConfigMethod': 'Automatic'},
+            'Interface': {'DeviceName': 'en0', 'Hardware': 'AirPort', 'Type': 'Ethernet', 'UserDefinedName': 'Wi-Fi'},
+            'Proxies': {'ExceptionsList': ['*.local', '169.254/16'], 'FTPPassive': 1},
+            'UserDefinedName': 'Wi-Fi',
+        }},
+        'Sets': {nset: {
+            'Network': {
+                'Global': {'IPv4': {'ServiceOrder': [svc]}},
+                'Interface': {'en0': {'AirPort': {'JoinMode': 'Automatic'}}},
+                'Service': {svc: {'__LINK__': '/NetworkServices/' + svc}},
+            },
+            'UserDefinedName': 'Automatic',
+        }},
+    })
+    data.setdefault('__VERSION__', 20191120)
+    if not os.path.isdir(d):
+        os.makedirs(d, 0o755)
+    save(path, data, 0, 0, 0o644)
+    print('network: Wi-Fi service', svc, 'on en0 (DHCP) in preferences.plist')
+
+
 def main():
-    if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
+    args = sys.argv[1:]
+    only = None
+    if len(args) == 3 and args[0] == '--only':
+        only, args = args[1], args[2:]
+    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')) or only not in (None, 'network'):
         sys.exit(__doc__)
-    root = sys.argv[1]
+    root = args[0]
+    if only == 'network':
+        network(root)
+        return
     launchd(root)
     containers(root)
     activation(root)
     audio(root)
+    network(root)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
