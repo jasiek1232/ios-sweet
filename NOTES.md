@@ -179,6 +179,25 @@
     HLOS1_VOTE_TURING_MMU_TBU0_GDSC - so HLOS CAN reach the SMMU, maybe only with those TBU GDSC votes on (guess;
     would explain the smmu-show stall). Downstream icnss: smmu_iova_ipa 0xb0000000+64K, iova pool 0xa0000000+256M.
     New: `WLAND_CE_TRACE=1|2` prints each CE register access before doing it (+50 ms), 2 stops after ring setup.
+  - **CE trace run (wland-net4, log121, 2026-11-30, observed):** every CE register read/write of the ring setup
+    works (CTRL1 reads 0x00080800, ring bases a04xxxxx written). The reset comes right after the rx buffers are
+    posted: last line `wr 00ca42040 <- 00000020` (CE2 DR_WR_IDX); CE1's post (0x0ca41040 <- 0x20) was ~150 ms
+    earlier, the CE5 line never printed. So: register access fine, the copy engines' first DMA (descriptor fetch /
+    RRI write-back to 0xa04xxxxx through the apps SMMU, SID 0x80 unprogrammed) resets the SoC (guess: SMMU fault or
+    a stale translation that hits an XPU). The SMMU has to be programmed -> make its registers reachable first:
+    downstream TBU GDSC votes (GCC voter registers, Linux gdsc.c VOTABLE: clear bit 0 SW_COLLAPSE):
+    0x147d074 hlos1_vote_mm_snoc_mmu_tbu_rt, 0x147d078 _nrt, 0x147d060 turing_mmu_tbu1, 0x147d07c turing_mmu_tbu0
+    (upstream sm6375 apps_smmu power-domains = rt, nrt, turing tbu0). Next: read them, vote them on, smmu-show.
+  - **GDSC votes + smmu-show (wl-gdsc, log122, 2026-11-30 16:05, observed):** before: 0x147d060 = 00000001,
+    0x147d074/78/7c = 80000001 (bit 0 SW_COLLAPSE set); after clearing bit 0 all read back with bit 0 clear. smmu-show
+    STILL stalls the same way (no output, phone stays up). So not a power problem.
+    **Cause found (offline, confirmed in the compiler output, not yet on the phone):** /dev/pmem's MMIO loop
+    `pm_bounce[i] = r[i]` compiles to a POST-INDEXED load `ldr w10, [x0], #4` (clang -O2 arm64). A hypervisor that
+    traps an HLOS access (QHEE emulating the apps SMMU) needs ESR.ISV = 1 to emulate it, which a load/store with
+    writeback (or LDP) does not give: it cannot emulate, the CPU retries forever = the stall. The CE registers are not
+    trapped, so they worked with the same loop. Linux's readl/writel are plain `ldr wN, [xM]` asm for this reason.
+    Patch **0133** (`0133-miami-pmem-single-mmio.patch`): pm_mmio_rd32/wr32 inline asm (`ldr %w0, [%1]`,
+    `str %w0, [%1]`), now `ldr w10, [x0]`. Needs a kernel build + new boot image; then smmu-show again.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
