@@ -5,7 +5,9 @@ name: wifi
 #   wlprobe  READ-ONLY: SMEM header/partitions/items, modem SMP2P and GLINK items (miami addresses; writes nothing)
 #   wland    ios-flame's Wi-Fi daemon (Pixel 4 / SM8150) being ported to miami (SM6375). Only the ported commands
 #            run (smem smp2p items item smp2p-init boot shutdown); the rest refuse, as they still have SM8150 addresses.
-# Output: artifact "wifi-userland" (wifi-userland.tar.gz): bin/pmem, bin/wlprobe, bin/wland. Install by hand over SSH:
+#   netsvc   publishes an interface + lease to configd (default route, DNS); wland runs it for the WLAN utun
+#   nettest  DNS, TCP, then HTTPS, to check the connection end to end
+# Output: artifact "wifi-userland" (wifi-userland.tar.gz): bin/pmem, bin/wlprobe, bin/wland, bin/netsvc, bin/nettest. Install by hand over SSH:
 #   scp -O bin/* root@192.168.7.2:/private/var/local/bin/
 
 on:
@@ -48,6 +50,12 @@ jobs:
           "$IOS_CC" -O2 -Wall -Wextra -Wno-unused-parameter -o ../../out/bin/wland wland.c smem.c pmem.c glink.c link.c qmi.c \
             rmtfs.c pdmapper.c tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c
 
+      - name: netsvc and nettest (from ios-flame phone/tools)
+        run: |
+          cd phone/wifi
+          "$IOS_CC" -O2 -fobjc-arc -o ../../out/bin/netsvc netsvc.m -framework Foundation -framework SystemConfiguration
+          "$IOS_CC" -O2 -fobjc-arc -o ../../out/bin/nettest nettest.m -framework Foundation
+
       - name: Sign and package
         run: |
           cd out
@@ -59,6 +67,8 @@ jobs:
           done
           [ $bad = 0 ]
           for f in bin/*; do codesign -f -s - "$f"; done
+          # netsvc writes configd's dynamic store: needs its entitlements (SCDynamicStore write access)
+          codesign -f -s - --entitlements ../phone/wifi/netsvc-ents.plist bin/netsvc
           ls -la bin
           tar -czf ../wifi-userland.tar.gz .
 

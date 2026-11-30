@@ -213,6 +213,14 @@
     rmtfs/pd-mapper/tftp -> WLFW mission mode -> radio (ath10k-snoc CE/HTC/WMI). Not yet tried: join (wlan.conf
     ssid=/psk= in /var/local/wlan.conf), DHCP over utun (ipnet.c; netsvc from ios-flame phone/tools is NOT in this
     repo, so no configd/default route yet - ping the router directly), /dev/wlan bridge (kernel 0123 not ported).
+  - **🎉 JOINED + DHCP (wland-join1, log124, 2026-11-30 16:36, observed):** wlan.conf (ssid/psk) -> `wpa: crypto
+    self-test ok`, auth status 0, assoc status 0 aid 26, 4-way handshake, `*** WPA2 keys installed (group key yes) ***`,
+    `*** joined ***` (2462 MHz, -60 dBm), ipnet utun3, DHCP DISCOVER x2 -> OFFER -> ACK 192.168.11.139/24 router and
+    DNS 192.168.11.201, lease 7200 s; `netsvc -> No such file or directory` (not installed); rx keeps flowing (678
+    frames to the IP side in 180 s), tx 5 sent / 1 failed. Phone has no ifconfig/ping (toybox only).
+    Now in this branch: ios-flame's `netsvc` (+ netsvc-ents.plist, SCDynamicStore write access) and `nettest`
+    in phone/wifi, built by wifi.yml -> with netsvc in /var/local/bin, wland publishes the lease to configd
+    (default route + DNS) and `nettest` checks DNS / TCP / HTTPS.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
