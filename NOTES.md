@@ -281,6 +281,13 @@
     network first, then the strongest, at most 64. Display Zoom note: "Zoomed" = canvas_width 960 / canvas_height
     2079 in /var/mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist; deleting both keys (then
     restarting cfprefsd and rebooting) is Standard again.
+  - **🎉 JOIN FROM SETTINGS WORKS (wland with the scan-table fix, 2026-11-30 18:50, observed):** the phone's hotspot
+    'Motorola-Jasiek' is listed (bridge: 48-61 networks for wifid); picking it in Settings: `bridge: leave` (link
+    down 'fifirifi'), `bridge: join 'Motorola-Jasiek' (PMK) -> 0`, auth 0, assoc 0, 4-way handshake ->
+    `*** joined ***`, `bridge: link up`, internet works over it. The first try failed in the 4-way handshake
+    ("Authentication error" in state 4, ~3 s) - most likely a mistyped password (unconfirmed); the second try
+    joined in ~0.2 s. This is the path ios-flame never tested (ASSOCIATE -> sta_join -> FW_JOIN -> radio_join with
+    the PMK).
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and
