@@ -326,6 +326,12 @@
     apps are on the home screen and open. Script now: '*com.apple.LaunchServices*.csstore' (both files), runmigrator
     stopped after 90 s, then "reboot". Open: is runmigrator needed at all (lsd seeded by itself after the restart in
     run 2)? Doing the same offline in sweet-root-tweaks.py for fresh images (move + placeholders + no DB) is untested.
+  - **Fresh images (offline, tested on a fake root only):** sweet-root-tweaks.py step **stockapps** (also `--only
+    stockapps`): apps -> /Applications (root:wheel), their placeholders and every '*com.apple.LaunchServices*.csstore'
+    under InternalDaemon/*/Library/Caches into /private/var/local/stock-apps (moved.txt, placeholders.txt,
+    lsdb.txt "N /path": the layout sweet-stock-apps.sh undo reads); idempotent (second run: 0/0/0).
+    metal-install.sh runs it unless STOCK_APPS=0. Untested on a real first boot: without runmigrator, does lsd seed
+    by itself? (run 2's log says it does after a restart.) Fallback: `sweet-stock-apps.sh install` + reboot.
 - **IDLE DRAIN FIXED (log112, 2026-11-29 ~19:30, observed):** with BTAudioHALPlugin.driver moved to
   System/Library/Audio/Plug-Ins/HAL.disabled (by hand over SSH, then reboot): busy 0.0-0.1 CPUs (was ~0.9),
   little cluster at its lowest entry (300 asked / 288 running) with 3-10 % load, big 691 MHz 0 %; mediaserverd and

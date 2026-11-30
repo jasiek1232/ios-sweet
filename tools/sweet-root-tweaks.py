@@ -34,7 +34,16 @@ screen (image versions v8-v14 in NOTES.md):
                   its start, before en0 exists (wland makes it ~30 s later), so
                   without this it never runs DHCP on Wi-Fi (NOTES.md, 2026-11-30)
 
-  sudo sweet-root-tweaks.py --only network MOUNTED_ROOT   just that step (metal-install.sh)
+  stockapps       the 32 removable stock apps (Calculator, Clock, Notes, Weather, ...) from
+                  /private/var/staged_system_apps into /Applications (root:wheel), their
+                  stubs in /System/Library/AppPlaceholders and LaunchServices' database set
+                  aside in /private/var/local/stock-apps (same layout as
+                  tools/sweet-stock-apps.sh, whose `undo` works on it): lsd rebuilds the
+                  database at the first boot. On the phone the same steps + a reboot worked
+                  (2026-11-30); offline like this it is untested - if the apps are missing after
+                  the first boot, run tools/sweet-stock-apps.sh install once.
+
+  sudo sweet-root-tweaks.py --only network|stockapps MOUNTED_ROOT   just that step (metal-install.sh)
 """
 import glob, os, plistlib, shutil, sys, uuid
 
@@ -174,22 +183,70 @@ def network(root):
     print('network: Wi-Fi service', svc, 'on en0 (DHCP) in preferences.plist')
 
 
+def _chown_tree(path, uid, gid):
+    os.lchown(path, uid, gid)
+    for d, dirs, files in os.walk(path):
+        for n in dirs + files:
+            os.lchown(os.path.join(d, n), uid, gid)
+
+
+def stockapps(root):
+    staged = os.path.join(root, 'private/var/staged_system_apps')
+    apps = os.path.join(root, 'Applications')
+    holders = os.path.join(root, 'System/Library/AppPlaceholders')
+    keep = os.path.join(root, 'private/var/local/stock-apps')
+    os.makedirs(os.path.join(keep, 'placeholders'), exist_ok=True)
+    os.makedirs(os.path.join(keep, 'lsdb'), exist_ok=True)
+    moved = []
+    for name in sorted(os.listdir(staged)) if os.path.isdir(staged) else []:
+        if not name.endswith('.app') or os.path.exists(os.path.join(apps, name)):
+            continue
+        shutil.move(os.path.join(staged, name), os.path.join(apps, name))
+        _chown_tree(os.path.join(apps, name), 0, 0)
+        moved.append(name)
+    if moved:
+        with open(os.path.join(keep, 'moved.txt'), 'a') as f:
+            f.writelines(n + '\n' for n in moved)
+    done = []
+    listed = os.path.join(keep, 'moved.txt')
+    for name in (open(listed).read().split() if os.path.exists(listed) else []):
+        src = os.path.join(holders, name)
+        if os.path.isdir(src) and not os.path.exists(os.path.join(keep, 'placeholders', name)):
+            shutil.move(src, os.path.join(keep, 'placeholders', name))
+            done.append(name)
+    if done:
+        with open(os.path.join(keep, 'placeholders.txt'), 'a') as f:
+            f.writelines(n + '\n' for n in done)
+    dbs = sorted(glob.glob(os.path.join(root, 'private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/'
+                                        '*com.apple.LaunchServices*.csstore')))
+    if dbs:
+        lst = os.path.join(keep, 'lsdb.txt')
+        n0 = len(open(lst).read().splitlines()) if os.path.exists(lst) else 0
+        with open(lst, 'a') as f:
+            for i, db in enumerate(dbs, n0 + 1):
+                shutil.move(db, os.path.join(keep, 'lsdb', '%d.csstore' % i))
+                f.write('%d /%s\n' % (i, os.path.relpath(db, root)))
+    print('stockapps: %d apps -> /Applications, %d placeholders and %d database file(s) set aside'
+          % (len(moved), len(done), len(dbs)))
+
+
 def main():
     args = sys.argv[1:]
     only = None
     if len(args) == 3 and args[0] == '--only':
         only, args = args[1], args[2:]
-    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')) or only not in (None, 'network'):
+    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')) or only not in (None, 'network', 'stockapps'):
         sys.exit(__doc__)
     root = args[0]
-    if only == 'network':
-        network(root)
+    if only:
+        {'network': network, 'stockapps': stockapps}[only](root)
         return
     launchd(root)
     containers(root)
     activation(root)
     audio(root)
     network(root)
+    stockapps(root)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
