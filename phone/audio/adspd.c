@@ -8,6 +8,9 @@
  *                       the APR channel "apr_audio_svc": ADSP core state until ready, its service versions; keeps the
  *                       links serviced for SECS seconds (default 30) and prints what the ADSP sends
  *   adspd smp2p         the ADSP's SMP2P state (in: 443, out: 429)
+ *   adspd amp           READ-ONLY: the audio I2C bus (QUP1 SE4, qi2c.c) - who answers, and the AW882xx smart amps'
+ *                       registers 0x00-0x0f at 0x34 (speaker) / 0x35 (receiver), 16-bit big-endian
+ *   adspd i2c ADDR REG [N]   READ-ONLY: N (default 1) bytes from a register of a device on that bus
  *
  * miami DT (NOTES.md "AUDIO"): qcom,lpass@a400000 pas-id 1, firmware "adsp", memory adsp@86700000 32 MB; SMEM
  * host / GLINK remote pid 2 ("lpass" edge), IPCC client 3 (signal 0 GLINK, 2 SMP2P); qcom,smem = <443 429>.
@@ -24,6 +27,7 @@
 #include "smem.h"
 #include "link.h"
 #include "pdmapper.h"
+#include "qi2c.h"
 
 #define ADSP_HOST	2
 #define ADSP_IPCC	3		/* IPCC client LPASS */
@@ -471,11 +475,45 @@ static int up(unsigned secs)
 	return core_state == 1 ? 0 : 1;
 }
 
+/* ---------------------------------------------------------------- audio I2C bus (read only) */
+
+static int amp_probe(void)
+{
+	if (qi2c_init())
+		return 1;
+	static const struct { unsigned addr; const char *what; } bus[] = {
+		{ 0x08, "pm8008 (chip)" }, { 0x09, "pm8008 (regulators)" }, { 0x2c, "sx937x SAR?" },
+		{ 0x34, "AW882xx speaker" }, { 0x35, "AW882xx receiver" }, { 0x42, "FSA4480" }, { 0x5a, "awinic haptic" },
+	};
+	qi2c_quiet = 1;
+	for (unsigned i = 0; i < sizeof(bus) / sizeof(bus[0]); i++) {
+		uint8_t b;
+		int r = qi2c_read(bus[i].addr, 0x00, &b, 1);
+		printf("i2c: 0x%02x %-22s %s", bus[i].addr, bus[i].what, r ? "no answer\n" : "answers");
+		if (!r)
+			printf(" (reg 0 = %#04x)\n", b);
+	}
+	qi2c_quiet = 0;
+	for (unsigned a = 0x34; a <= 0x35; a++) {
+		printf("aw882xx 0x%02x:", a);
+		for (uint8_t r = 0; r < 0x10; r++) {
+			uint8_t b[2];
+			if (qi2c_read(a, r, b, 2)) {
+				printf(" ----");
+				continue;
+			}
+			printf(" %02x%02x", b[0], b[1]);
+		}
+		printf("   (regs 0x00-0x0f; 0x00 = chip id)\n");
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if (argc < 2) {
-		fprintf(stderr, "usage: adspd boot | up [SECS] | smp2p\n");
+		fprintf(stderr, "usage: adspd boot | up [SECS] | smp2p | amp | i2c ADDR REG [N]\n");
 		return 2;
 	}
 	pm_init();
@@ -483,6 +521,19 @@ int main(int argc, char **argv)
 		return 1;
 	if (!strcmp(argv[1], "smp2p")) {
 		smp2p_show();
+		return 0;
+	}
+	if (!strcmp(argv[1], "amp"))
+		return amp_probe();
+	if (!strcmp(argv[1], "i2c") && argc >= 4) {
+		if (qi2c_init())
+			return 1;
+		unsigned n = argc > 4 ? (unsigned)strtoul(argv[4], NULL, 0) : 1;
+		uint8_t b[16];
+		if (n < 1 || n > 16 || qi2c_read((unsigned)strtoul(argv[2], NULL, 0), (uint8_t)strtoul(argv[3], NULL, 0), b, n))
+			return 1;
+		for (unsigned i = 0; i < n; i++)
+			printf("%02x%s", b[i], i + 1 < n ? " " : "\n");
 		return 0;
 	}
 	if (!strcmp(argv[1], "boot"))

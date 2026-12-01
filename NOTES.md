@@ -59,6 +59,11 @@
   USM 0xc, LSM 0xd -> upstream Linux service ids are right. adspd now takes the header length from hdr_field.
   Step 2 done. Next (step 3, speaker tone): LPASS core HW vote + LPI pins for secondary MI2S, AW882xx over I2C (SE
   0x4c90000), AFE port 0x1002 config/start, ASM stream + ADM COPP + routing, shared memory map (apps SMMU SID 0xa1).
+- **Step 3a (offline, not run yet): `adspd amp`, read-only.** phone/audio/qi2c.c = the kernel fuel-gauge GENI I2C
+  driver (0128) ported to userland for QUP1 **SE4** (i2c@4c90000; Linux gcc-sm6375.c: S4 halt 0x534d8, vote
+  0x7900c bit 25, RCG 0x534dc; pins gpio4/5 function 1 = qup14, pull-up - pinctrl-sm6375.c). Probes 0x08/0x09
+  pm8008, 0x2c, 0x34/0x35 AW882xx, 0x42 FSA4480, 0x5a haptic (1-byte read of reg 0), then the amps' 16-bit
+  registers 0x00-0x0f. Amp DT: no reset GPIO, irq gpio59 (0x34) / gpio100 (0x35). `adspd i2c ADDR REG [N]`.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

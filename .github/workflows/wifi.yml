@@ -66,7 +66,7 @@ jobs:
         run: |
           cd phone/audio
           "$IOS_CC" -O2 -Wall -Wextra -Wno-unused-parameter -I../wifi -DGLINK_HOST=2 -DGLINK_IPCC=3 \
-            '-DPDMAPPER_JSN_DIR="/var/local/fw/adsp"' -o ../../out/bin/adspd adspd.c \
+            '-DPDMAPPER_JSN_DIR="/var/local/fw/adsp"' -o ../../out/bin/adspd adspd.c qi2c.c \
             ../wifi/smem.c ../wifi/pmem.c ../wifi/glink.c ../wifi/link.c ../wifi/qmi.c ../wifi/pdmapper.c
 
       - name: Sign and package
