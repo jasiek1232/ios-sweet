@@ -7,6 +7,9 @@
   tools/sweet-launchd.py show LABEL             print one job
   tools/sweet-launchd.py wland add|remove       the Wi-Fi boot job org.sweet.wland: `wland auto` once per boot
                                                 (needs kernel 0133+ and /private/var/local/bin/{wland,netsvc})
+  tools/sweet-launchd.py adspd add|remove [DB]  the audio boot job org.sweet.adspd: `adspd auto` (the speaker for
+                                                iOS's sound, through SweetAudio.driver; amp DB under its loudest,
+                                                default 6; needs /private/var/local/bin/adspd, tools/sweet-audio.sh)
 
   --host root@192.168.7.2 (default), or an ~/.ssh/config name such as phone
 
@@ -72,7 +75,7 @@ def find(plist, label):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--host', default='root@192.168.7.2')
-    ap.add_argument('cmd', choices=['list', 'off', 'on', 'show', 'wland'])
+    ap.add_argument('cmd', choices=['list', 'off', 'on', 'show', 'wland', 'adspd'])
     ap.add_argument('args', nargs='*')
     a = ap.parse_args()
     raw, plist = load(a.host)
@@ -114,6 +117,34 @@ def main():
             print('org.sweet.wland removed')
         else:
             sys.exit('usage: sweet-launchd.py wland add|remove')
+        save(a.host, plist, raw)
+        return
+
+    if a.cmd == 'adspd':
+        # the speaker (branch audio): adspd auto = boot the audio DSP once per phone boot and play what the audio
+        # server's plug-in sends (log /var/local/adspd.log, off with /var/local/adspd.off or sweetaudio=0)
+        key = '/System/Library/LaunchDaemons/org.sweet.adspd.plist'
+        what = a.args[0] if a.args else ''
+        if what == 'add':
+            job = {
+                'Label': 'org.sweet.adspd',
+                'ProgramArguments': ['/private/var/local/bin/adspd', 'auto'],
+                'RunAtLoad': True,
+                'UserName': 'root',
+                'StandardOutPath': '/dev/console',
+                'StandardErrorPath': '/dev/console',
+            }
+            if len(a.args) > 1:
+                job['EnvironmentVariables'] = {'ADSPD_ATT': str(int(a.args[1]))}
+            plist['LaunchDaemons'][key] = job
+            print('org.sweet.adspd added: the speaker comes up by itself at the next boot (log /var/local/adspd.log)')
+        elif what == 'remove':
+            if plist['LaunchDaemons'].pop(key, None) is None:
+                print('org.sweet.adspd: not there')
+                return
+            print('org.sweet.adspd removed')
+        else:
+            sys.exit('usage: sweet-launchd.py adspd add [DB] | remove')
         save(a.host, plist, raw)
         return
 

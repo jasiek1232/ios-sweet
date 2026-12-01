@@ -69,6 +69,15 @@ jobs:
             '-DPDMAPPER_JSN_DIR="/var/local/fw/adsp"' -o ../../out/bin/adspd adspd.c qi2c.c \
             ../wifi/smem.c ../wifi/pmem.c ../wifi/glink.c ../wifi/link.c ../wifi/qmi.c ../wifi/pdmapper.c
 
+      - name: SweetAudio.driver (the audio server's plug-in; iOS's speaker sound to adspd serve)
+        run: |
+          d=out/plugins/SweetAudio.driver
+          mkdir -p "$d"
+          "$IOS_CC" -O2 -Wall -Wno-unused-parameter -bundle -o "$d/SweetAudio" phone/audio/sweet_audio_plugin.c \
+            -framework CoreFoundation
+          cp phone/audio/SweetAudio-Info.plist "$d/Info.plist"
+          plutil -lint "$d/Info.plist"
+
       - name: Sign and package
         env:
           RUNMIGRATOR_ENTS_B64: ${{ secrets.RUNMIGRATOR_ENTS_B64 }}
@@ -82,6 +91,9 @@ jobs:
           done
           [ $bad = 0 ]
           for f in bin/*; do codesign -f -s - "$f"; done
+          w=$(nm -m plugins/SweetAudio.driver/SweetAudio | grep "weak external" | grep -v "____chkstk_darwin" || true)
+          if [ -n "$w" ]; then echo "::error::SweetAudio weak-imports (missing on iOS 16): $w"; exit 1; fi
+          codesign -f -s - plugins/SweetAudio.driver
           # netsvc writes configd's dynamic store: needs its entitlements (SCDynamicStore write access)
           codesign -f -s - --entitlements ../phone/wifi/netsvc-ents.plist bin/netsvc
           # runmigrator: with the repository secret RUNMIGRATOR_ENTS_B64 (base64 of the entitlements of the phone's own

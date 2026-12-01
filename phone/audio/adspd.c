@@ -28,6 +28,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include "miami.h"
 #include "pmem.h"
 #include "smem.h"
@@ -1588,293 +1593,434 @@ static int start_audiopd(void)
 	return 0;
 }
 
-/* ---- the tone */
+/* ---- the speaker path: DSP audio up, then port + amp + stream (run 12, 2026-12-01: first sound) ---- */
 
-static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
+/*
+ * The DSP's audio side up: boot + APR (bring_up), the audio PD over FastRPC with its listener, then AVCS state 5
+ * ("all modules loaded"), and the SMMU entry the stream's buffers need (stream 0xa1: done here, once, so all of
+ * adspd's SMMU writes happen together). 0 = ready.
+ */
+static int dsp_audio_up(void)
 {
-	uint32_t h_macro = 0, h_dcodec = 0;
-	int v_macro = 0, v_dcodec = 0, amp_on = 0, afe_on = 0, clk_on = 0, asm_open = 0, mapped = 0, adm_open = 0, rc = 1;
-	uint32_t map_handle = 0, copp = 0;
-	unsigned bclk = TONE_RATE * bits * 2;
-
-	printf("tone: %u s of %u Hz, 48 kHz stereo, %u-bit I2S (bit clock %u Hz), amp at -%u dB, %s\n", secs, TONE_HZ,
-	       bits, bclk, att_db, full ? "full (AFE + amp + ASM/ADM stream)" : "afe only (AFE + amp, silence)");
-	if (qi2c_init())
-		return 1;
+	const char *hm = getenv("TONE_HEAP_MB");
+	if (hm && atoi(hm) >= 1 && atoi(hm) <= 8)
+		audio_heap_size = (uint64_t)atoi(hm) << 20;
 	if (bring_up())
 		return 1;
-
-	/*
-	 * 1. LPASS core HW vote. This phone's DT only uses "lpass_audio_hw_vote" (audio-ref-clk src 0xb = the DCODEC
-	 * block, 4) for the LPI pins, bolero and the sound card; run 2: block 4 answered at once (handle 0x17), block 3
-	 * (HW macro) never did, nor did DEVICE_STOP / the V1 clock set. Block 4 is asked first now, and again every few
-	 * seconds if it is silent, to see whether AFE only starts answering some time after boot.
-	 */
-	(void)h_macro;
-	(void)v_macro;
-
-	/* 0a. the audio PD (run 5) */
-	{
-		const char *hm = getenv("TONE_HEAP_MB");
-		if (hm && atoi(hm) >= 1 && atoi(hm) <= 8)
-			audio_heap_size = (uint64_t)atoi(hm) << 20;
-	}
 	if (!getenv("TONE_NO_AUDIOPD")) {
 		int r = start_audiopd();
-		printf("tone: audio PD %s\n", r ? "NOT started (see above)" : "started");
-		service(5000);		/* its calls to the listener, if any, show here */
-		printf("tone: listener served %d calls so far\n", lst_calls);
-		/*
-		 * Run 10: ASM still silent 30 s after the audio PD. Downstream q6core (Moto sm6375 kernel techpack/audio
-		 * dsp/q6core.c) reads AVCS_CMD_ADSP_EVENT_GET_STATE as: non-zero = ready, 5 =
-		 * ADSP_MODULES_READY_AVS_STATE ("ADSP state up with all modules loaded"). We only ever waited for 1.
-		 * Watch it for 20 s now.
-		 */
-		int last = -100;
-		for (int i = 0; i < 20; i++) {
-			core_state = -1;
-			apr_send_p(APR_SVC_ADSP_CORE, 0, next_token++, AVCS_CMD_ADSP_EVENT_GET_STATE, NULL, 0, 1);
-			service(1000);
-			if (core_state != last)
-				printf("[%6llu] tone: ADSP state %d%s\n", (unsigned long long)link_ms(), core_state,
-				       core_state == 5 ? " (AVS up, all modules loaded)" : core_state == 1 ? " (ready)" : "");
-			last = core_state;
-			if (core_state == 5)
-				break;
-		}
+		printf("audio: audio PD %s\n", r ? "NOT started (see above)" : "started");
 	}
-
-	/*
-	 * 0. Run 3: AFE answers the HW vote but no set-param (V1 or V2), DEVICE_STOP or devote. Is the audio PD up?
-	 * Ask the service registry, and see which APR services answer at all (harmless commands, errors expected).
-	 */
-	if (sr_node != 0xffffffff) {
-		servreg_send(SERVREG_REGISTER_LISTENER, "msm/adsp/audio_pd", 0, 0);
-		uint64_t end = link_ms() + 3000;
-		while (link_ms() < end && !sr_answers)
-			service(20);
-		if (!sr_answers)
-			printf("servreg: no answer from the notifier at %u:%x\n", sr_node, sr_port);
-		service(1000);		/* a state change it may send right after */
-	} else {
-		printf("servreg: the ADSP announced no notifier (service 0x42)\n");
-	}
-	{
-		uint32_t h0 = 0;
-		int r = apr_cmd(APR_SVC_ASM, 0, (TONE_SESSION << 8) | 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &h0, 4, 0);
-		printf("probe: ASM (unmap handle 0): %s\n", r < 0 ? "NO ANSWER" : "answers");
-		r = apr_cmd(APR_SVC_ADM, AFE_PORT_SEC_MI2S_RX, 0, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, 0);
-		printf("probe: ADM (close COPP on %#x): %s\n", AFE_PORT_SEC_MI2S_RX, r < 0 ? "NO ANSWER" : "answers");
-		got_versions = 0;
-		apr_send(APR_SVC_ADSP_CORE, AVCS_GET_VERSIONS, NULL, 0);
+	int st = -1;
+	for (int i = 0; i < 30 && st != 5; i++) {
+		core_state = -1;
+		apr_send_p(APR_SVC_ADSP_CORE, 0, next_token++, AVCS_CMD_ADSP_EVENT_GET_STATE, NULL, 0, 1);
 		service(1000);
-		printf("probe: core (versions): %s\n", got_versions ? "answers" : "NO ANSWER");
+		if (core_state != st)
+			printf("[%6llu] audio: ADSP state %d%s\n", (unsigned long long)link_ms(), core_state,
+			       core_state == 5 ? " (AVS up, all modules loaded)" : "");
+		st = core_state;
 	}
-	for (int i = 0; i < 6 && !v_dcodec; i++) {
-		apr_timeout_ms = 2500;
-		if (afe_vote(AFE_HW_DCODEC_BLOCK, &h_dcodec) == 0)
-			v_dcodec = 1;
-		apr_timeout_ms = 2000;
-	}
-	if (!v_dcodec)
-		goto out;
-
-	/* 2. LPI pins: gpio10 SCK, gpio11 WS (function 1), gpio12 SD0, gpio13 SD1 (function 2) */
-	static const struct { unsigned pin, func; } pins[] = { { 10, 1 }, { 11, 1 }, { 12, 2 }, { 13, 2 } };
-	const char *el = getenv("TONE_LPI");
-	int do_lpi = v_dcodec || (el && atoi(el) == 1);
-	if (!do_lpi)
-		printf("tone: LPI pins NOT touched (no HW vote: their registers may be unclocked; TONE_LPI=1 forces)\n");
-	for (unsigned i = 0; do_lpi && i < 4; i++) {
-		uint64_t pa = LPI_TLMM_PA + pins[i].pin * 0x1000ull;
-		printf("lpi: gpio%u cfg %08x", pins[i].pin, rd32(pa));
-		wr32(pa, LPI_CFG(pins[i].func));
-		printf(" -> %08x\n", rd32(pa));
-	}
-
-	/* 3. MI2S bit clock (internal: the SoC is the I2S master) */
-	if (mi2s_clock(bclk))
-		goto out;
-	clk_on = 1;
-
-	/* 4. AFE port 0x1002: I2S config, start */
-	struct { uint32_t minor; uint16_t bits, chmode, stereo, ws; uint32_t rate; uint16_t fmt, res; }
-		__attribute__((packed)) i2s = { 1, (uint16_t)bits, 1 /* SD0 */, 1 /* stereo */, 1 /* WS internal */,
-						TONE_RATE, 0, 0 };
-	int r = afe_port_param(AFE_PORT_SEC_MI2S_RX, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s,
-			       sizeof(i2s));
-	printf("tone: AFE port %#x I2S config: %s\n", AFE_PORT_SEC_MI2S_RX, r ? "FAILED" : "ok");
-	if (r)
-		goto out;
-	uint16_t start[2] = { AFE_PORT_SEC_MI2S_RX, 0 };
-	r = apr_cmd(APR_SVC_AFE, 0, AFE_PORT_SEC_MI2S_RX, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0);
-	printf("tone: AFE port %#x start: %s\n", AFE_PORT_SEC_MI2S_RX, r ? "FAILED" : "ok");
-	if (r)
-		goto out;
-	afe_on = 1;
-
-	/* 5. the amp: the bit clock runs now (silence), so its PLL can lock */
-	amp_on = 1;
-	if (aw_start(0x34, bits, att_db) < 0)
-		goto out;
-
-	if (!full) {
-		printf("tone: afe only - holding for %u s (the speaker should stay silent)\n", secs);
-		service(secs * 1000u);
-		rc = 0;
-		goto out;
-	}
-
-	/* 6. buffers: NBUF copies of one 50 ms chunk (22 whole periods, so they loop seamlessly), 16-bit stereo */
 	/*
 	 * DT qcom,msm-audio-ion: iommus <&apps_smmu 0xa1 0x0>, qcom,smmu-sid-mask = 0xf. Downstream msm_audio_ion puts
 	 * (0xa1 & 0xf) << 32 into every buffer address it gives the ADSP, and the ADSP turns those upper bits into the
-	 * low bits of its stream id: addresses below carry SID_BITS, and the SMMU entry is for exactly 0xa1.
+	 * low bits of its stream id: buffer addresses carry SID_BITS, and the SMMU entry is for exactly 0xa1.
 	 */
 	if (smmu_identity(0xa1, 0x0))
-		goto out;
-	{
-		static int16_t chunk[CHUNK_FRAMES * 2];
-		for (unsigned i = 0; i < CHUNK_FRAMES; i++) {
-			int16_t s = (int16_t)(16384.0 * sin(2.0 * M_PI * TONE_HZ * i / TONE_RATE));	/* -6 dBFS */
-			chunk[2 * i] = chunk[2 * i + 1] = s;
-		}
-		for (unsigned b = 0; b < NBUF; b++)
-			pm_wr(AUDIO_PA + b * sizeof(chunk), chunk, sizeof(chunk));
-		printf("tone: %u buffers of %u bytes at %#llx\n", NBUF, (unsigned)sizeof(chunk),
-		       (unsigned long long)AUDIO_PA);
-	}
+		return 1;
+	return st == 5 ? 0 : 1;
+}
 
-	/* 7. ASM: map the buffers, open a PCM playback stream, its format */
+/* what is set up of the path, for path_stop() */
+static struct path {
+	int v_dcodec, amp_on, afe_on, clk_on, asm_open, mapped, adm_open;
+	uint32_t h_dcodec, map_handle, copp;
+} pth;
+
+static void path_stop(void)
+{
+	struct path *p = &pth;
+	if (p->amp_on)
+		aw_stop(0x34);
+	if (p->asm_open)
+		apr_cmd(APR_SVC_ASM, TONE_PORT, TONE_SESSION, ASM_STREAM_CMD_CLOSE, NULL, 0, 0);
+	if (p->adm_open) {
+		apr_dport = (int)p->copp;	/* Linux q6adm_device_close: src_port = the port, dest_port = the COPP */
+		apr_cmd(APR_SVC_ADM, AFE_PORT_SEC_MI2S_RX, 0, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, 0);
+		apr_dport = -1;
+	}
+	if (p->mapped)
+		apr_cmd(APR_SVC_ASM, 0, (TONE_SESSION << 8) | 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &p->map_handle, 4, 0);
+	if (p->afe_on) {
+		uint16_t stop[2] = { AFE_PORT_SEC_MI2S_RX, 0 };
+		apr_cmd(APR_SVC_AFE, 0, AFE_PORT_SEC_MI2S_RX, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0);
+	}
+	if (p->clk_on)
+		mi2s_clock(0);
+	if (p->v_dcodec)
+		afe_devote(AFE_HW_DCODEC_BLOCK, p->h_dcodec);
+	memset(p, 0, sizeof(*p));
+}
+
+/*
+ * Port 0x1002 + amp + a PCM stream of session 1 through a COPP to it, running (no data queued yet): run 12's
+ * sequence. full = 0: only the port and the amp (silence). 0 = playing; on failure what was set up is undone.
+ */
+static int path_start(unsigned bits, unsigned att_db, int full)
+{
+	struct path *p = &pth;
+	unsigned bclk = TONE_RATE * bits * 2;
+	int r;
+
+	memset(p, 0, sizeof(*p));
+	/* LPASS core HW vote: the DCODEC block (DT lpass_audio_hw_vote) - the LPI pins and LPAIF need it */
+	for (int i = 0; i < 3 && !p->v_dcodec; i++)
+		if (afe_vote(AFE_HW_DCODEC_BLOCK, &p->h_dcodec) == 0)
+			p->v_dcodec = 1;
+	if (!p->v_dcodec)
+		goto fail;
+	/* LPI pins: gpio10 SCK, gpio11 WS (function 1), gpio12 SD0, gpio13 SD1 (function 2), 8 mA, no pull */
+	static const struct { unsigned pin, func; } pins[] = { { 10, 1 }, { 11, 1 }, { 12, 2 }, { 13, 2 } };
+	for (unsigned i = 0; i < 4; i++)
+		wr32(LPI_TLMM_PA + pins[i].pin * 0x1000ull, LPI_CFG(pins[i].func));
+	/* MI2S bit clock (the SoC is the I2S master), then port 0x1002: I2S config, start */
+	if (mi2s_clock(bclk))
+		goto fail;
+	p->clk_on = 1;
+	struct { uint32_t minor; uint16_t bits, chmode, stereo, ws; uint32_t rate; uint16_t fmt, res; }
+		__attribute__((packed)) i2s = { 1, (uint16_t)bits, 1 /* SD0 */, 1 /* stereo */, 1 /* WS internal */,
+						TONE_RATE, 0, 0 };
+	r = afe_port_param(AFE_PORT_SEC_MI2S_RX, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s));
+	if (r)
+		goto fail;
+	uint16_t start[2] = { AFE_PORT_SEC_MI2S_RX, 0 };
+	r = apr_cmd(APR_SVC_AFE, 0, AFE_PORT_SEC_MI2S_RX, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0);
+	printf("audio: AFE port %#x start: %s\n", AFE_PORT_SEC_MI2S_RX, r ? "FAILED" : "ok");
+	if (r)
+		goto fail;
+	p->afe_on = 1;
+	/* the amp, now that the bit clock runs (its PLL locks on it) */
+	p->amp_on = 1;
+	if (aw_start(0x34, bits, att_db) < 0)
+		goto fail;
+	if (!full)
+		return 0;
+	/* ASM: map the buffer area, open a PCM playback stream (no post-processing), its format */
 	{
 		struct { uint16_t pool, nreg; uint32_t prop; uint32_t lsw, msw, size; } __attribute__((packed)) m = {
 			3 /* ADSP_MEMORY_MAP_SHMEM8_4K_POOL */, 1, 0, (uint32_t)AUDIO_PA, (uint32_t)(AUDIO_PA >> 32) | SID_BITS,
 			AUDIO_MAP_SIZE };
 		r = apr_cmd(APR_SVC_ASM, 0, (TONE_SESSION << 8) | 0, ASM_CMD_SHARED_MEM_MAP_REGIONS, &m, sizeof(m),
 			    ASM_CMDRSP_SHARED_MEM_MAP_REGIONS);
-		map_handle = rsp_w[0];
-		printf("tone: ASM memory map: %s (handle %#x)\n", r ? "FAILED" : "ok", map_handle);
 		if (r)
-			goto out;
-		mapped = 1;
+			goto fail;
+		p->map_handle = rsp_w[0];
+		p->mapped = 1;
 	}
 	{
 		struct { uint32_t mode; uint16_t sink, bits; uint32_t popp, fmt; } __attribute__((packed)) o = {
 			0, 0 /* device matrix */, 16, ASM_NULL_POPP_TOPOLOGY, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 };
-		r = apr_cmd(APR_SVC_ASM, TONE_PORT, TONE_SESSION, ASM_STREAM_CMD_OPEN_WRITE_V3, &o, sizeof(o), 0);
-		printf("tone: ASM open write (session %u): %s\n", TONE_SESSION, r ? "FAILED" : "ok");
-		if (r)
-			goto out;
-		asm_open = 1;
+		if (apr_cmd(APR_SVC_ASM, TONE_PORT, TONE_SESSION, ASM_STREAM_CMD_OPEN_WRITE_V3, &o, sizeof(o), 0))
+			goto fail;
+		p->asm_open = 1;
 	}
 	{
 		struct { uint32_t blk; uint16_t ch, bits; uint32_t rate; uint16_t sgn, res; uint8_t map[8]; }
 			__attribute__((packed)) f = { 20, 2, 16, TONE_RATE, 1, 0, { 1, 2 } };	/* FL, FR */
-		r = apr_cmd(APR_SVC_ASM, TONE_PORT, TONE_SESSION, ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2, &f, sizeof(f), 0);
-		printf("tone: ASM media format: %s\n", r ? "FAILED" : "ok");
-		if (r)
-			goto out;
+		if (apr_cmd(APR_SVC_ASM, TONE_PORT, TONE_SESSION, ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2, &f, sizeof(f), 0))
+			goto fail;
 	}
-
-	/* 8. ADM: a COPP on the AFE port, and the matrix route session 1 -> that COPP */
+	/* ADM: a COPP on the port (no processing), the matrix route session 1 -> it */
 	{
 		struct { uint16_t flags, mode, ep1, ep2; uint32_t topo; uint16_t ch, bits; uint32_t rate; uint8_t map[8]; }
 			__attribute__((packed)) o = { 0, 1 /* playback */, AFE_PORT_SEC_MI2S_RX, 0, NULL_COPP_TOPOLOGY, 2,
 						      (uint16_t)bits, TONE_RATE, { 1, 2 } };
 		r = apr_cmd(APR_SVC_ADM, AFE_PORT_SEC_MI2S_RX, 0, ADM_CMD_DEVICE_OPEN_V5, &o, sizeof(o),
 			    ADM_CMDRSP_DEVICE_OPEN_V5);
-		copp = (rsp_w[1] & 0xffff);
-		printf("tone: ADM open on %#x: %s (status %#x, COPP %u)\n", AFE_PORT_SEC_MI2S_RX,
-		       r || rsp_w[0] ? "FAILED" : "ok", rsp_w[0], copp);
-		if (r || rsp_w[0] || copp == 0xff)
-			goto out;
-		adm_open = 1;
+		p->copp = rsp_w[1] & 0xffff;
+		if (r || rsp_w[0] || p->copp == 0xff)
+			goto fail;
+		p->adm_open = 1;
 	}
 	{
 		struct { uint32_t matrix, nsess; uint16_t session, ncopp; uint16_t copp, pad; } __attribute__((packed)) m = {
-			0 /* AUDIO_RX */, 1, TONE_SESSION, 1, (uint16_t)copp, 0 };
-		r = apr_cmd(APR_SVC_ADM, 0, 0, ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &m, sizeof(m), 0);
-		printf("tone: ADM route session %u -> COPP %u: %s\n", TONE_SESSION, copp, r ? "FAILED" : "ok");
-		if (r)
-			goto out;
+			0 /* AUDIO_RX */, 1, TONE_SESSION, 1, (uint16_t)p->copp, 0 };
+		if (apr_cmd(APR_SVC_ADM, 0, 0, ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &m, sizeof(m), 0))
+			goto fail;
 	}
-
-	/* 9. run, and keep 4 buffers queued */
 	{
 		uint32_t run[3] = { 0, 0, 0 };
-		r = apr_cmd(APR_SVC_ASM, TONE_PORT, TONE_SESSION, ASM_SESSION_CMD_RUN_V2, run, sizeof(run), 0);
-		printf("tone: ASM run: %s\n", r ? "FAILED" : "ok");
-		if (r)
-			goto out;
+		if (apr_cmd(APR_SVC_ASM, TONE_PORT, TONE_SESSION, ASM_SESSION_CMD_RUN_V2, run, sizeof(run), 0))
+			goto fail;
 	}
-	{
-		uint32_t sent = 0, chunk_bytes = CHUNK_FRAMES * 4, total = secs * 20u;
-		uint64_t end = link_ms() + secs * 1000ull + 3000;
-		while (link_ms() < end && wdone < total) {
-			while (sent < total && sent < wdone + 4) {
-				uint64_t pa = AUDIO_PA + (sent % NBUF) * (uint64_t)chunk_bytes;
-				uint32_t w[8] = { (uint32_t)pa, (uint32_t)(pa >> 32) | SID_BITS, map_handle, chunk_bytes, sent, 0, 0,
-						  0 };
-				if (apr_send_p(APR_SVC_ASM, TONE_PORT, sent % NBUF, ASM_DATA_CMD_WRITE_V2, w, sizeof(w),
-					       sent >= 3) < 0)
-					break;
-				sent++;
-			}
-			link_poll(10);
-			smp2p_service();
-		}
-		printf("tone: %u buffers sent, %u done (%u with an error) in %.1f s of audio\n", sent, wdone, wdone_bad,
-		       wdone / 20.0);
-		rc = wdone >= total && !wdone_bad ? 0 : 1;
-	}
+	wdone = wdone_bad = 0;
+	printf("[%6llu] audio: playing (amp -%u dB)\n", (unsigned long long)link_ms(), att_db);
+	return 0;
+fail:
+	printf("audio: the speaker path did NOT start (see above)\n");
+	path_stop();
+	return -1;
+}
 
-out:
-	printf("tone: stopping\n");
-	if (amp_on)
-		aw_stop(0x34);
-	if (asm_open)
-		apr_cmd(APR_SVC_ASM, TONE_PORT, TONE_SESSION, ASM_STREAM_CMD_CLOSE, NULL, 0, 0);
-	if (adm_open) {
-		apr_dport = (int)copp;		/* Linux q6adm_device_close: src_port = the port, dest_port = the COPP */
-		apr_cmd(APR_SVC_ADM, AFE_PORT_SEC_MI2S_RX, 0, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, 0);
-		apr_dport = -1;
+/* queue one buffer of the stream: PA in the mapped area, n bytes */
+static int path_write(uint64_t pa, uint32_t bytes, uint32_t seq)
+{
+	uint32_t w[8] = { (uint32_t)pa, (uint32_t)(pa >> 32) | SID_BITS, pth.map_handle, bytes, seq, 0, 0, 0 };
+	return apr_send_p(APR_SVC_ASM, TONE_PORT, seq & 0xff, ASM_DATA_CMD_WRITE_V2, w, sizeof(w), 1);
+}
+
+/* ---- the tone (step 3b's test) ---- */
+
+static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
+{
+	int rc = 1;
+	printf("tone: %u s of %u Hz, 48 kHz stereo, %u-bit I2S, amp at -%u dB, %s\n", secs, TONE_HZ, bits, att_db,
+	       full ? "full" : "port + amp only (silence)");
+	if (qi2c_init() || dsp_audio_up())
+		return 1;
+	if (path_start(bits, att_db, full))
+		return 1;
+	if (!full) {
+		service(secs * 1000u);
+		path_stop();
+		return 0;
 	}
-	if (mapped)
-		apr_cmd(APR_SVC_ASM, 0, (TONE_SESSION << 8) | 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &map_handle, 4, 0);
-	if (afe_on) {
-		uint16_t stop[2] = { AFE_PORT_SEC_MI2S_RX, 0 };
-		apr_cmd(APR_SVC_AFE, 0, AFE_PORT_SEC_MI2S_RX, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0);
-	}
-	if (clk_on)
-		mi2s_clock(0);
-	if (v_dcodec)
-		afe_devote(AFE_HW_DCODEC_BLOCK, h_dcodec);
-	if (v_macro)
-		afe_devote(AFE_HW_MACRO_BLOCK, h_macro);
-	printf("tone: listening 5 s more for late answers\n");
-	service(5000);
-	smp2p_show();
-	{
-		uint64_t pa;
-		uint32_t sz;
-		char why[129] = { 0 };
-		if (smem_get(SMEM_HOST_GLOBAL, 423, &pa, &sz) == 0 && sz) {	/* ADSP crash reason (Linux qcom_q6v5) */
-			pm_rd(pa, why, sz < 128 ? (sz + 3) & ~3u : 128);
-			why[sz < 128 ? sz : 128] = 0;
-			printf("adsp crash reason (smem 423, %u bytes): \"%s\"\n", sz, why);
-		} else {
-			printf("adsp crash reason: none (smem 423 not allocated)\n");
+	/* NBUF copies of one 50 ms chunk (22 whole periods of 440 Hz, so they loop seamlessly), -6 dBFS */
+	static int16_t chunk[CHUNK_FRAMES * 2];
+	for (unsigned i = 0; i < CHUNK_FRAMES; i++)
+		chunk[2 * i] = chunk[2 * i + 1] = (int16_t)(16384.0 * sin(2.0 * M_PI * TONE_HZ * i / TONE_RATE));
+	for (unsigned b = 0; b < NBUF; b++)
+		pm_wr(AUDIO_PA + b * sizeof(chunk), chunk, sizeof(chunk));
+	uint32_t sent = 0, total = secs * 20u;
+	uint64_t end = link_ms() + secs * 1000ull + 3000;
+	while (link_ms() < end && wdone < total) {
+		while (sent < total && sent < wdone + 4) {
+			if (path_write(AUDIO_PA + (sent % NBUF) * (uint64_t)sizeof(chunk), sizeof(chunk), sent) < 0)
+				break;
+			sent++;
 		}
+		link_poll(10);
+		smp2p_service();
 	}
+	printf("tone: %u buffers sent, %u done (%u with an error) in %.1f s of audio\n", sent, wdone, wdone_bad,
+	       wdone / 20.0);
+	rc = wdone >= total && !wdone_bad ? 0 : 1;
+	path_stop();
 	printf("tone: %s\n", rc ? "did NOT finish cleanly (see above)" : "done");
 	return rc;
+}
+
+/* ---- serve: iOS's sound to the speaker (step 4) ---- */
+
+/*
+ * The audio server's plug-in (SweetAudio.driver, phone/audio/sweet_audio_plugin.c, after HackiOS's RedwoodAudio)
+ * sends what iOS mixed for the speaker - 48 kHz, 16-bit, stereo - as datagrams to SWEET_AUDIO_SOCKET. Here they go
+ * into a ring (1 s), and from it into the DSP stream: SRV_BUFS buffers of 10 ms, SRV_INFLIGHT of them queued
+ * (writes go out as the DSP hands buffers back; when the ring is empty, silence). The path is started when sound
+ * arrives and stopped after SRV_IDLE_MS of nothing but silence (or nothing at all). Both sides run at "48 kHz" by
+ * different clocks (the plug-in's mach time, the DSP's LPASS): the ring absorbs the drift; beyond 300 ms of backlog
+ * the oldest is dropped.
+ */
+#define SWEET_AUDIO_SOCKET	"/private/var/run/sweet-audio.sock"
+#define SRV_FRAMES		480			/* 10 ms */
+#define SRV_BUFS		16
+#define SRV_INFLIGHT		6
+#define SRV_IDLE_MS		10000
+#define RING_FRAMES		48000
+
+static int srv_sock = -1;
+static uint32_t ring[RING_FRAMES];			/* one stereo frame per word */
+static volatile uint64_t ring_in, ring_out;		/* frames ever put in / taken out */
+static uint64_t srv_last_sound, srv_frames_in, srv_dropped;
+static int srv_playing;
+
+/* from the GLINK poll loop: everything the plug-in sent since, into the ring */
+static void sock_pump(void)
+{
+	static uint8_t d[8192];
+	for (;;) {
+		ssize_t n = recv(srv_sock, d, sizeof(d), MSG_DONTWAIT);
+		if (n <= 0)
+			break;
+		uint32_t frames = (uint32_t)n / 4, nz = 0;
+		const uint32_t *f = (const uint32_t *)d;
+		for (uint32_t i = 0; i < frames; i++) {
+			nz |= f[i];
+			ring[ring_in++ % RING_FRAMES] = f[i];
+		}
+		srv_frames_in += frames;
+		if (nz)
+			srv_last_sound = link_ms();
+	}
+	/*
+	 * Playing: 300 ms behind -> drop down to 100 ms. Starting (the path takes ~0.6 s): keep up to 900 ms, so the
+	 * first sound plays late rather than not at all.
+	 */
+	uint64_t limit = srv_playing ? RING_FRAMES * 3 / 10 : RING_FRAMES * 9 / 10;
+	if (ring_in - ring_out > limit) {
+		uint64_t keep = srv_playing ? RING_FRAMES / 10 : limit;
+		srv_dropped += ring_in - ring_out - keep;
+		ring_out = ring_in - keep;
+	}
+}
+
+static void idle_pump(void)
+{
+	listener_pump();
+	if (srv_sock >= 0)
+		sock_pump();
+}
+
+static int serve(unsigned att_db)
+{
+	if (qi2c_init() || dsp_audio_up())
+		return 1;
+	link_idle = idle_pump;		/* the listener and the socket, from every poll round */
+	unlink(SWEET_AUDIO_SOCKET);
+	srv_sock = socket(AF_UNIX, SOCK_DGRAM, 0);
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	strlcpy(a.sun_path, SWEET_AUDIO_SOCKET, sizeof(a.sun_path));
+#ifdef __APPLE__
+	a.sun_len = (unsigned char)SUN_LEN(&a);
+#endif
+	int rcv = 512 * 1024;
+	if (srv_sock < 0 || bind(srv_sock, (struct sockaddr *)&a, (socklen_t)SUN_LEN(&a)) ||
+	    setsockopt(srv_sock, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv)) || chmod(SWEET_AUDIO_SOCKET, 0666)) {
+		perror("serve: " SWEET_AUDIO_SOCKET);
+		return 1;
+	}
+	printf("[%6llu] serve: waiting for sound on %s (amp -%u dB when playing)\n", (unsigned long long)link_ms(),
+	       SWEET_AUDIO_SOCKET, att_db);
+	int playing = 0, fails = 0;
+	uint32_t sent = 0;
+	uint64_t started = 0, report = 0;
+	for (;;) {
+		link_poll(5);
+		smp2p_service();
+		if (adsp_state & 1) {
+			printf("serve: the ADSP reports a fatal error - stopping\n");
+			return 1;
+		}
+		uint64_t now = link_ms();
+		if (!playing) {
+			if (srv_last_sound && now - srv_last_sound < 1000) {
+				if (path_start(16, att_db, 1) == 0) {
+					playing = srv_playing = 1;
+					fails = 0;
+					sent = 0;
+					started = report = now;
+				} else if (++fails >= 3) {
+					printf("serve: the path failed 3 times - giving up\n");
+					return 1;
+				} else {
+					service(2000);
+				}
+			}
+			continue;
+		}
+		/* keep SRV_INFLIGHT buffers queued: from the ring, the rest silence */
+		while (sent - wdone < SRV_INFLIGHT) {
+			static uint32_t b[SRV_FRAMES];
+			uint32_t have = (uint32_t)(ring_in - ring_out), n = have < SRV_FRAMES ? have : SRV_FRAMES;
+			for (uint32_t i = 0; i < n; i++)
+				b[i] = ring[ring_out++ % RING_FRAMES];
+			memset(b + n, 0, (SRV_FRAMES - n) * 4);
+			uint64_t pa = AUDIO_PA + (uint64_t)(sent % SRV_BUFS) * sizeof(b);
+			pm_wr(pa, b, sizeof(b));
+			if (path_write(pa, sizeof(b), sent) < 0)
+				break;
+			sent++;
+		}
+		if (now - report >= 10000) {
+			printf("[%6llu] serve: %llu s played, %u buffers done (%u errors), %llu frames in, %llu dropped\n",
+			       (unsigned long long)now, (unsigned long long)(now - started) / 1000, wdone, wdone_bad,
+			       (unsigned long long)srv_frames_in, (unsigned long long)srv_dropped);
+			report = now;
+		}
+		if (now - srv_last_sound > SRV_IDLE_MS) {
+			printf("[%6llu] serve: %u s of silence - stopping the speaker\n", (unsigned long long)now,
+			       SRV_IDLE_MS / 1000);
+			path_stop();
+			playing = srv_playing = 0;
+			srv_last_sound = 0;
+			ring_out = ring_in;
+		}
+	}
+}
+
+/*
+ * The boot job (sweet-launchd.py adspd add): as wland's auto - once per phone boot (stamp /var/local/adspd.boot),
+ * log /var/local/adspd.log (.prev = the boot before), off with /var/local/adspd.off or boot-arg sweetaudio=0,
+ * no jetsam limit. It waits for wland's SMMU entry first (both program free SMMU slots: one at a time), at most
+ * 90 s. The amp attenuation: ADSPD_ATT (dB, default 6).
+ */
+#define ADSPD_LOG	"/var/local/adspd.log"
+#define ADSPD_STAMP	"/var/local/adspd.boot"
+int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t size);
+struct memlimit_properties { int32_t active; uint32_t active_attr; int32_t inactive; uint32_t inactive_attr; };
+
+static int smmu_has(uint32_t sid)
+{
+	uint32_t nsmr = rd32(SMMU_PA + 0x20) & 0xff;
+	for (uint32_t i = 0; i < nsmr && i < 128; i++) {
+		uint32_t smr = rd32(SMMU_PA + 0x800 + 4 * i);
+		if ((smr >> 31) && smr_match(smr, sid, 0))
+			return 1;
+	}
+	return 0;
+}
+
+static int auto_serve(void)
+{
+	struct memlimit_properties ml = { 2048, 0, 2048, 0 };
+	int mrc = memorystatus_control(7, getpid(), 0, &ml, sizeof(ml));
+	char args[1024] = "";
+	size_t n = sizeof(args) - 1;
+	sysctlbyname("kern.bootargs", args, &n, NULL, 0);
+	if (!access("/var/local/adspd.off", F_OK) || strstr(args, "sweetaudio=0")) {
+		fprintf(stderr, "adspd: off (/var/local/adspd.off or sweetaudio=0)\n");
+		return 0;
+	}
+	struct timeval bt = { 0 };
+	n = sizeof(bt);
+	sysctlbyname("kern.boottime", &bt, &n, NULL, 0);
+	char stamp[32] = "", now[32];
+	snprintf(now, sizeof(now), "%ld\n", (long)bt.tv_sec);
+	FILE *f = fopen(ADSPD_STAMP, "r");
+	if (f) {
+		if (!fgets(stamp, sizeof(stamp), f))
+			stamp[0] = 0;
+		fclose(f);
+	}
+	if (!strcmp(stamp, now)) {
+		fprintf(stderr, "adspd: already started in this boot\n");
+		return 1;
+	}
+	if ((f = fopen(ADSPD_STAMP, "w"))) {
+		fputs(now, f);
+		fclose(f);
+	}
+	rename(ADSPD_LOG, ADSPD_LOG ".prev");
+	if (freopen(ADSPD_LOG, "a", stdout))
+		dup2(fileno(stdout), 2);
+	setvbuf(stdout, NULL, _IONBF, 0);
+	printf("adspd auto: boot %ld, memory limit 2048 MB -> %d\n", (long)bt.tv_sec, mrc);
+	if (access("/var/local/wland.off", F_OK)) {
+		int i;
+		for (i = 0; i < 90 && !smmu_has(0x80); i++)
+			sleep(1);
+		printf("adspd auto: wland's SMMU entry %s after %d s\n", i < 90 ? "there" : "NOT there", i);
+	}
+	const char *ea = getenv("ADSPD_ATT");
+	unsigned att = ea ? (unsigned)atoi(ea) : 6;
+	return serve(att > 90 ? 90 : att);
 }
 
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if (argc < 2) {
-		fprintf(stderr, "usage: adspd boot | up [SECS] | smp2p | amp | i2c ADDR REG [N] | tone [SECS] [afe]\n");
+		fprintf(stderr, "usage: adspd boot | up [SECS] | smp2p | amp | i2c ADDR REG [N] | tone [SECS] [afe] | serve [ATT_DB] | auto\n");
 		return 2;
 	}
 	pm_init();
@@ -1901,6 +2047,13 @@ int main(int argc, char **argv)
 		return boot_adsp() ? 1 : 0;
 	if (!strcmp(argv[1], "up"))
 		return up(argc > 2 ? (unsigned)atoi(argv[2]) : 30);
+	if (!strcmp(argv[1], "serve")) {
+		const char *ea = getenv("ADSPD_ATT");
+		unsigned att = argc > 2 ? (unsigned)atoi(argv[2]) : ea ? (unsigned)atoi(ea) : 6;
+		return serve(att > 90 ? 90 : att);
+	}
+	if (!strcmp(argv[1], "auto"))
+		return auto_serve();
 	if (!strcmp(argv[1], "tone")) {
 		/* TONE_BITS=16|32 (I2S slot width, default 16), TONE_ATT=dB of amp attenuation (default 12) */
 		const char *eb = getenv("TONE_BITS"), *ea = getenv("TONE_ATT");

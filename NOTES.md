@@ -176,6 +176,20 @@
   audiopd (heap 3 MB hyp-assigned to VMs 22/37, pgid = pid) + listener serving /var/local/fw/{dsp/adsp,acdb} ->
   ADSP state 5 -> AFE/ASM/ADM as Linux q6afe/q6asm/q6adm. Unknown: whether the audio PD/listener is strictly needed
   now that the header bug is fixed (TONE_NO_AUDIOPD=1 would tell).
+- **Step 4 (iOS playback), written 2026-12-01, NOT run yet.** Design: no kernel change. (a) `SweetAudio.driver`
+  (phone/audio/sweet_audio_plugin.c + SweetAudio-Info.plist, built by wifi.yml into plugins/): HackiOS's
+  RedwoodAudio HAL plug-in from ios-topaz (devices "Speaker", "Hawking", "Actuator", "Codec" so VirtualAudio builds
+  the speaker route; clock = mach time at 48 kHz) changed to sendto() 48 kHz s16 stereo in <= 512-frame datagrams to
+  the UNIX socket /private/var/run/sweet-audio.sock (non-blocking, SO_NOSIGPIPE; no listener = dropped); no volume
+  ioctl (iOS keeps the X speaker in software volume). Goes to /System/Library/Audio/Plug-Ins/HAL/; VirtualAudio.plugin
+  back from /Library/Audio/Plug-Ins/HAL.disabled (it crashed mediaserverd only when no device existed) -
+  tools/sweet-audio.sh install|undo|show. (b) `adspd serve [DB]` / `adspd auto` (launchd org.sweet.adspd via
+  tools/sweet-launchd.py adspd add [DB]; once per boot, /var/local/adspd.log, off: /var/local/adspd.off or
+  sweetaudio=0; waits up to 90 s for wland's SMR 0x80 so their SMMU slot picks do not race): DSP + audio PD +
+  listener + state 5 + SMR 0xa1 at start; socket -> 1 s ring (drained from link_idle together with the FastRPC
+  listener); path_start (vote, pins, clock, port, amp at -DB (default 6), ASM/ADM, run) on the first non-silent
+  data, 16 x 10 ms buffers with 6 queued, silence when the ring is empty, backlog > 300 ms dropped to 100 ms (900 ms
+  allowed while starting), path_stop after 10 s of silence. `adspd tone` now uses the same path_start/path_stop.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
