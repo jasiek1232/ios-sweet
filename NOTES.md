@@ -220,6 +220,13 @@
   first 20 and turns them into motor on/off (block length + 10 ms, at least 20 ms). Off: ADSPD_HAPTIC=0 or
   /var/local/haptic.off. Unknown: whether iOS plays on the Actuator at all here (ios-topaz says only when the
   identity says closed-loop haptics).
+- **Step 5 run 1 (2026-12-01, adspd.log at boot), observed:** gpio102 was cfg 0x1 io 0 (input, pull-down: chip held
+  in reset); after the pulse 0x5a gives no answer, **0x58 answers**, chip id 0x00, EFRD9 0xbc -> AW86224/AW86225;
+  regs 0x00-0x0f `00 10 10 3f 29 00 00 80 04 00 01 ...`; setup finished. No "haptic: iOS plays" lines after typing
+  and a ringtone; Settings has no Keyboard Feedback > Haptic (only clicks). Guess: MobileGestalt says no haptics.
+  tools/sweet-gestalt.py: show / set (`haptics`) / `undo` DeviceSupportsHaptics, haptics, DeviceSupportsClosedLoopHaptics,
+  DeviceSupports3rdPartyHaptics, VibratorCapability in the MG cache's CacheExtra (backups: phone .sweet-orig,
+  VM ~/fw/backup/MobileGestalt-orig.plist). Motor feel test (`adspd haptic 500`) not reported yet.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
