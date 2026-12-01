@@ -226,7 +226,14 @@
   and a ringtone; Settings has no Keyboard Feedback > Haptic (only clicks). Guess: MobileGestalt says no haptics.
   tools/sweet-gestalt.py: show / set (`haptics`) / `undo` DeviceSupportsHaptics, haptics, DeviceSupportsClosedLoopHaptics,
   DeviceSupports3rdPartyHaptics, VibratorCapability in the MG cache's CacheExtra (backups: phone .sweet-orig,
-  VM ~/fw/backup/MobileGestalt-orig.plist). Motor feel test (`adspd haptic 500`) not reported yet.
+  VM ~/fw/backup/MobileGestalt-orig.plist).
+- **Step 5 run 2 (2026-12-01): VIBRATION WORKS (user: "Nice it works").** `adspd haptic 500`: state 6 (CONT go),
+  stopped cleanly, sysst 0x10, syser 0x01 (PLL_REF_ER, read-clear; no visible effect). MG cache before: none of the
+  haptics answers in CacheExtra (48 answers, build 20H392); after `sweet-gestalt.py haptics` + reboot iOS plays on
+  the Actuator: adspd.log "haptic: iOS plays 256 frames, peak 138 ... 17695" (blocks of 256 frames arrive in bursts
+  of 3-7 with the same ms stamp; a ramp up like a ringtone's vibration). Felt on the phone. Open: one strength only
+  (CONT drive level fixed at the DT's 0x7f) - could follow the peak via CONTCFG6 drive level 1; fresh images do not
+  get the MG haptics answers yet (sweet-gestalt.py works on a running phone only).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
