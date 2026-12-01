@@ -510,7 +510,8 @@ static void apr_rx(const uint8_t *d, uint32_t n)
 	uint32_t np = (n - hlen) / 4;
 	if (h.opcode == ASM_DATA_EVENT_WRITE_DONE_V2) {
 		/* { buffer address lsw, msw, status }: only the first few and the failures are printed */
-		uint32_t st = np >= 3 ? p[2] : 0;
+		/* { buffer address lsw, msw, mem map handle, status } (run 12: word 2 is the map handle, not the status) */
+		uint32_t st = np >= 4 ? p[3] : 0;
 		wdone++;
 		if (st)
 			wdone_bad++;
@@ -552,6 +553,8 @@ static void apr_rx(const uint8_t *d, uint32_t n)
 	}
 }
 
+static int apr_dport = -1;	/* when >= 0: dest_port differs from src_port (ADM close: dest = the COPP id) */
+
 static int apr_send_p(uint8_t svc, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t len,
 		      int quiet)
 {
@@ -559,7 +562,7 @@ static int apr_send_p(uint8_t svc, uint16_t port, uint32_t token, uint32_t opcod
 	struct apr_hdr h = {
 		.hdr_field = APR_HDR_FIELD_SEQ, .pkt_size = (uint16_t)(sizeof(h) + len),
 		.src_svc = svc, .src_domain = APR_DOMAIN_APPS, .src_port = port,
-		.dest_svc = svc, .dest_domain = APR_DOMAIN_ADSP, .dest_port = port,
+		.dest_svc = svc, .dest_domain = APR_DOMAIN_ADSP, .dest_port = apr_dport >= 0 ? (uint16_t)apr_dport : port,
 		.token = token, .opcode = opcode,
 	};
 	if (sizeof(h) + len > sizeof(b))
@@ -1831,8 +1834,11 @@ out:
 		aw_stop(0x34);
 	if (asm_open)
 		apr_cmd(APR_SVC_ASM, TONE_PORT, TONE_SESSION, ASM_STREAM_CMD_CLOSE, NULL, 0, 0);
-	if (adm_open)
+	if (adm_open) {
+		apr_dport = (int)copp;		/* Linux q6adm_device_close: src_port = the port, dest_port = the COPP */
 		apr_cmd(APR_SVC_ADM, AFE_PORT_SEC_MI2S_RX, 0, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, 0);
+		apr_dport = -1;
+	}
 	if (mapped)
 		apr_cmd(APR_SVC_ASM, 0, (TONE_SESSION << 8) | 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &map_handle, 4, 0);
 	if (afe_on) {

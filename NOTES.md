@@ -164,6 +164,18 @@
   (CMD_RSP), not 0x250 = type 2 (SEQ_CMD)** (Linux apr.h: 0 event, 1 cmd_rsp, 2 seq_cmd, 3 nseq_cmd). Core and the
   AFE HW vote answered anyway; the AFE/ASM/ADM dispatchers drop "responses". Fixed for run 12 (everything else as
   run 11: audio PD + listener, then the full tone path for the first time).
+- **MILESTONE 2026-12-01 18:14: FIRST SOUND. Run 12 (`tone12.txt`): Jan heard the 3 s 440 Hz beep from the
+  loudspeaker.** Whole path answered EOK: ASM/ADM probes now answer (EBADPARAM, expected); DCODEC vote; LPI pins;
+  clock set **V1** (AFE_SVC_CMD_SET_PARAM) ok; port 0x1002 I2S config via SET_PARAM_V2 ok; DEVICE_START ok; AW88261
+  0x34 PLL locked at the first check (SYSST 0x0011 -> 0x0311 after start, SYSCTRL 0x3240, I2SCTRL1 0x0408, vol reg
+  0x0080 = -12 dB) - on chip defaults, no acf; SMMU SID 0xa1 identity (CB6 via SMR7); ASM map handle 0xb086a258;
+  open write, media fmt, ADM open V5 (COPP 0), route, run; 60 x 50 ms writes all done in 3.0 s. Teardown all EOK
+  except ADM close (EBADPARAM: dest_port must be the COPP id, as Linux q6adm_device_close - fixed). The "60 with an
+  error" was my parse: write-done payload is { lsw, msw, map handle, status } - fixed (status = word 3).
+  Recipe that works (adspd tone): PAS boot -> GLINK/QRTR/pd-mapper -> apr_audio_svc (APR hdr 0x250!) -> FastRPC
+  audiopd (heap 3 MB hyp-assigned to VMs 22/37, pgid = pid) + listener serving /var/local/fw/{dsp/adsp,acdb} ->
+  ADSP state 5 -> AFE/ASM/ADM as Linux q6afe/q6asm/q6adm. Unknown: whether the audio PD/listener is strictly needed
+  now that the header bug is fixed (TONE_NO_AUDIOPD=1 would tell).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
