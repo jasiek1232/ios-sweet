@@ -196,7 +196,14 @@
   except about half a second of silence" after a pause = my backlog limit: the restart took ~0.45 s, then
   >300 ms backlog was dropped to 100 ms (dropped 24896 -> 43648 frames at the 2nd start) - the start of the sound
   was thrown away. Step 4b: never drop late sound (only > 900 ms); catch up by skipping zero frames while > 50 ms
-  waits; after 5 s silence only the amp is muted (HMUTE), the path stops after 120 s. Boot job not added yet.
+  waits; after 5 s silence only the amp is muted (HMUTE), the path stops after 120 s.
+- **Step 4b confirmed (Jan, 2026-12-01 21:18): "works great"** - adspd from the boot job org.sweet.adspd
+  (`adspd auto`, Jan had added it with tools/sweet-launchd.py adspd add before 4b; the new binary was swapped in
+  as adspd.new + mv, then reboot). iOS sound plays on the loudspeaker at boot without SSH.
+  Open: fresh images do not get audio yet (sweet-root-tweaks.py has no audio step: SweetAudio.driver, VirtualAudio
+  back from HAL.disabled, /var/local/fw/{adsp,dsp,acdb}, adspd + job); the amp's aw882xx_pid_2113_acf.bin unused;
+  earpiece amp 0x35, mics/headset (WCD9370), haptics not done; whether the audio PD is needed now (TONE_NO_AUDIOPD=1)
+  untested.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
