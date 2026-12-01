@@ -6,8 +6,8 @@
  *     Datagrams of at most 512 frames (net.local.dgram.maxdgram is 2048 bytes); never waits, never raises SIGPIPE;
  *     with no adspd listening, sends fail and the samples are dropped (counted as refused).
  *   - no volume ioctl: iOS keeps the iPhone X speaker in software volume (see below), adspd sets the amplifier.
- *   - /dev/redwood-haptic and /dev/redwood-mic do not exist on this port: the haptics are dropped and the
- *     microphone is silence, as the original does without them.
+ *   - the actuator's (haptics') samples go to adspd too, SWEET_HAPTIC_SOCKET, instead of /dev/redwood-haptic.
+ *   - /dev/redwood-mic does not exist on this port: the microphone is silence, as the original does without it.
  * The rest is the original, unchanged:
  *
  * RedwoodAudio.driver: the output device of iOS on this machine.
@@ -36,7 +36,7 @@
  *               only port is this input; without it everything stays on the null port.
  *   "Actuator"  one output of one channel: the iPhone's Taptic Engine, on which iOS plays its
  *               haptics as waveforms (through the chain 'd22_actuator_general'); its samples go to
- *               the kernel's motor driver, /dev/redwood-haptic (see actuator_write())
+ *               adspd (see actuator_write())
  *   "Codec"     one input of one channel: on an iPhone, the audio codec that the built-in
  *               microphones are on, of which the virtual audio device makes the built-in microphone
  *               port; its samples come from the kernel, /dev/redwood-mic (the phone's main
@@ -83,6 +83,7 @@
 #define REDWOOD_AUDIO_CHANNELS  2
 #define REDWOOD_AUDIO_FRAME     4       /* bytes: 16-bit signed little-endian, left then right */
 #define SWEET_AUDIO_SOCKET      "/private/var/run/sweet-audio.sock"
+#define SWEET_HAPTIC_SOCKET     "/private/var/run/sweet-haptic.sock"	/* the actuator's samples (mono), to adspd */
 #define SWEET_AUDIO_DGRAM       512     /* frames per datagram (2048 bytes) */
 
 /* ---- the AudioServerPlugIn interface (macOS: CoreAudio/AudioServerPlugIn.h, AudioHardwareBase.h) ---- */
@@ -257,6 +258,7 @@ static AudioServerPlugInHostRef host;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int sink = -1;                   /* the datagram socket to adspd */
 static struct sockaddr_un sink_addr;
+static struct sockaddr_un haptic_addr;    /* the same socket sends the actuator's samples here */
 static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
@@ -374,6 +376,10 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 		sink_addr.sun_family = AF_UNIX;
 		strlcpy(sink_addr.sun_path, SWEET_AUDIO_SOCKET, sizeof(sink_addr.sun_path));
 		sink_addr.sun_len = (unsigned char)SUN_LEN(&sink_addr);
+		memset(&haptic_addr, 0, sizeof(haptic_addr));
+		haptic_addr.sun_family = AF_UNIX;
+		strlcpy(haptic_addr.sun_path, SWEET_HAPTIC_SOCKET, sizeof(haptic_addr.sun_path));
+		haptic_addr.sun_len = (unsigned char)SUN_LEN(&haptic_addr);
 	}
 	say("sweet: audio: the speaker is with the HAL (samples to %s: %s)\n", SWEET_AUDIO_SOCKET,
 	    sink < 0 ? strerror(errno) : "socket ready");
@@ -990,14 +996,12 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
 
 /*
  * What iOS plays on the actuator -- the haptics: the system's feedbacks and the ringer's vibration,
- * CoreHaptics' patterns, UIKit's feedbacks, as waveforms of one channel -- goes to the kernel's motor
- * driver (/dev/redwood-haptic, bsd/dev/redwood_haptic.c, haptic=5), which plays Android's own
- * waveforms on the phone's motor by it. (iOS plays on this device at all only because the device
- * tree says the phone's haptics are "closed-loop": see mkidentity.py.) Said the first times, with
- * how loud.
+ * CoreHaptics' patterns, UIKit's feedbacks, as waveforms of one channel. On ios-topaz they went to a kernel
+ * motor driver (/dev/redwood-haptic); here, like the speaker's sound, to adspd (SWEET_HAPTIC_SOCKET), which
+ * owns the I2C bus the phone's haptic driver sits on. Only blocks with something in them are sent (the
+ * actuator's stream runs on with silence). Said the first times, with how strong.
  */
-static int haptic = -1;          /* the motor driver; -2: not there (the kernel runs without haptic=5) */
-static unsigned haptic_said;
+static unsigned haptic_said, haptic_refused;
 
 static void
 actuator_write(const int16_t *samples, UInt32 frames)
@@ -1009,17 +1013,23 @@ actuator_write(const int16_t *samples, UInt32 frames)
 
 		peak = v > peak ? v : peak;
 	}
-	if (haptic == -1) {
-		haptic = open("/dev/redwood-haptic", O_WRONLY | O_NONBLOCK);
-		haptic = haptic >= 0 ? haptic : -2;
+	if (peak == 0) {
+		return;
 	}
-	if (haptic >= 0) {
-		(void)write(haptic, samples, (size_t)frames * 2);
+	for (UInt32 left = frames; left > 0;) {
+		UInt32 n = left < SWEET_AUDIO_DGRAM ? left : SWEET_AUDIO_DGRAM;
+
+		if (sink < 0 || sendto(sink, samples, (size_t)n * 2, MSG_DONTWAIT,
+		    (const struct sockaddr *)&haptic_addr, haptic_addr.sun_len) < 0) {
+			haptic_refused++;
+		}
+		samples += n;
+		left -= n;
 	}
-	if (peak > 0 && haptic_said < 12) {
+	if (haptic_said < 12) {
 		haptic_said++;
-		say("redwood: audio: the actuator plays: %u frames, peak %d of 32768%s\n", (unsigned)frames, peak,
-		    haptic >= 0 ? "" : " (no /dev/redwood-haptic: not felt)");
+		say("sweet: audio: the actuator plays: %u frames, peak %d of 32768 (to adspd: %s)\n", (unsigned)frames,
+		    peak, haptic_refused ? "refused" : "sent");
 	}
 }
 

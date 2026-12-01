@@ -11,6 +11,9 @@
  *   adspd amp           READ-ONLY: the audio I2C bus (QUP1 SE4, qi2c.c) - who answers, and the AW882xx smart amps'
  *                       registers 0x00-0x0f at 0x34 (speaker) / 0x35 (receiver), 16-bit big-endian
  *   adspd i2c ADDR REG [N]   READ-ONLY: N (default 1) bytes from a register of a device on that bus
+ *   adspd haptic [MS]   step 5: the vibration motor (haptic.c): reset (gpio102), chip id at 0x5a/0x58, setup, then MS
+ *                       (default 300, 0 = none, at most 3000) of vibration. Don't run it while sound plays (the boot
+ *                       job's serve uses the same I2C bus)
  *   adspd tone [SECS] [afe]  step 3b: boot + APR as "up", then LPASS HW votes, LPI pins gpio10-13, SEC MI2S bit clock,
  *                       AFE port 0x1002 I2S config + start, AW88261 0x34 power-up (PLL check) and unmute, then (unless
  *                       "afe") apps SMMU identity for stream 0xa1/0xf, ASM shared memory + PCM stream, ADM COPP +
@@ -26,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
 #include <math.h>
 #include <sys/socket.h>
@@ -39,6 +43,7 @@
 #include "link.h"
 #include "pdmapper.h"
 #include "qi2c.h"
+#include "haptic.h"
 #include "qmi.h"
 
 #define ADSP_HOST	2
@@ -1865,11 +1870,89 @@ static void sock_pump(void)
 	}
 }
 
+/*
+ * The haptics (step 5): the plug-in sends what iOS plays on its "Actuator" (the Taptic Engine's waveforms, mono,
+ * 48 kHz) to SWEET_HAPTIC_SOCKET, only the blocks with something in them. The phone's motor driver (haptic.c) runs
+ * in CONT mode - its own resonance, one strength - so the waveform becomes on/off: on while blocks come, until
+ * their length (at least HAP_MIN_MS) plus HAP_TAIL_MS after the last. Off: ADSPD_HAPTIC=0 or /var/local/haptic.off
+ * (the blocks are then still counted and logged).
+ */
+#define SWEET_HAPTIC_SOCKET	"/private/var/run/sweet-haptic.sock"
+#define HAP_MIN_MS		20
+#define HAP_TAIL_MS		10
+#define HAP_LOG			20
+
+static int hap_sock = -1, hap_ok, hap_on;
+static uint64_t hap_until, hap_blocks, hap_frames;
+
+static void hap_pump(void)
+{
+	static int16_t d[4096];
+	for (;;) {
+		ssize_t n = recv(hap_sock, d, sizeof(d), MSG_DONTWAIT);
+		if (n <= 0)
+			break;
+		uint32_t frames = (uint32_t)n / 2;
+		int peak = 0;
+		for (uint32_t i = 0; i < frames; i++) {
+			int v = d[i] < 0 ? -d[i] : d[i];
+			peak = v > peak ? v : peak;
+		}
+		hap_blocks++;
+		hap_frames += frames;
+		uint64_t now = link_ms(), ms = frames / 48 + HAP_TAIL_MS;
+		if (ms < HAP_MIN_MS)
+			ms = HAP_MIN_MS;
+		if (peak && now + ms > hap_until)
+			hap_until = now + ms;
+		if (hap_blocks <= HAP_LOG)
+			printf("[%6llu] haptic: iOS plays %u frames, peak %d of 32768%s\n", (unsigned long long)now, frames,
+			       peak, hap_ok ? "" : " (motor off)");
+	}
+}
+
+/* from the serve loop: the motor on or off */
+static void hap_run(uint64_t now)
+{
+	if (!hap_ok)
+		return;
+	if (!hap_on && now < hap_until) {
+		haptic_on();
+		hap_on = 1;
+	} else if (hap_on && now >= hap_until) {
+		haptic_off();
+		hap_on = 0;
+	}
+}
+
+static int bind_dgram(const char *path, int rcvbuf)
+{
+	unlink(path);
+	int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	strlcpy(a.sun_path, path, sizeof(a.sun_path));
+#ifdef __APPLE__
+	a.sun_len = (unsigned char)SUN_LEN(&a);
+#endif
+	if (s < 0 || bind(s, (struct sockaddr *)&a, (socklen_t)SUN_LEN(&a)) ||
+	    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) || chmod(path, 0666)) {
+		fprintf(stderr, "serve: %s: %s\n", path, strerror(errno));
+		if (s >= 0)
+			close(s);
+		return -1;
+	}
+	return s;
+}
+
 static void idle_pump(void)
 {
 	listener_pump();
 	if (srv_sock >= 0)
 		sock_pump();
+	if (hap_sock >= 0) {
+		hap_pump();
+		hap_run(link_ms());	/* here too: path_start and DSP commands wait in poll rounds */
+	}
 }
 
 static void amp_mute(int on)
@@ -1881,20 +1964,16 @@ static int serve(unsigned att_db)
 {
 	if (qi2c_init() || dsp_audio_up())
 		return 1;
-	link_idle = idle_pump;		/* the listener and the socket, from every poll round */
-	unlink(SWEET_AUDIO_SOCKET);
-	srv_sock = socket(AF_UNIX, SOCK_DGRAM, 0);
-	struct sockaddr_un a = { .sun_family = AF_UNIX };
-	strlcpy(a.sun_path, SWEET_AUDIO_SOCKET, sizeof(a.sun_path));
-#ifdef __APPLE__
-	a.sun_len = (unsigned char)SUN_LEN(&a);
-#endif
-	int rcv = 512 * 1024;
-	if (srv_sock < 0 || bind(srv_sock, (struct sockaddr *)&a, (socklen_t)SUN_LEN(&a)) ||
-	    setsockopt(srv_sock, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv)) || chmod(SWEET_AUDIO_SOCKET, 0666)) {
-		perror("serve: " SWEET_AUDIO_SOCKET);
+	link_idle = idle_pump;		/* the listener and the sockets, from every poll round */
+	srv_sock = bind_dgram(SWEET_AUDIO_SOCKET, 512 * 1024);
+	if (srv_sock < 0)
 		return 1;
-	}
+	const char *eh = getenv("ADSPD_HAPTIC");
+	if ((eh && atoi(eh) == 0) || access("/var/local/haptic.off", F_OK) == 0)
+		printf("serve: haptics: motor left off (ADSPD_HAPTIC=0 or /var/local/haptic.off)\n");
+	else
+		hap_ok = haptic_init(1) == 0;
+	hap_sock = bind_dgram(SWEET_HAPTIC_SOCKET, 64 * 1024);
 	printf("[%6llu] serve: waiting for sound on %s (amp -%u dB when playing; muted after %u s of silence, off "
 	       "after %u s)\n", (unsigned long long)link_ms(), SWEET_AUDIO_SOCKET, att_db, SRV_MUTE_MS / 1000,
 	       SRV_STOP_MS / 1000);
@@ -1909,6 +1988,7 @@ static int serve(unsigned att_db)
 			return 1;
 		}
 		uint64_t now = link_ms();
+		hap_run(now);
 		if (!playing) {
 			if (srv_last_sound && now - srv_last_sound < 1000) {
 				if (path_start(16, att_db, 1) == 0) {
@@ -2043,7 +2123,7 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if (argc < 2) {
-		fprintf(stderr, "usage: adspd boot | up [SECS] | smp2p | amp | i2c ADDR REG [N] | tone [SECS] [afe] | serve [ATT_DB] | auto\n");
+		fprintf(stderr, "usage: adspd boot | up [SECS] | smp2p | amp | haptic [MS] | i2c ADDR REG [N] | tone [SECS] [afe] | serve [ATT_DB] | auto\n");
 		return 2;
 	}
 	pm_init();
@@ -2055,6 +2135,10 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "amp"))
 		return amp_probe();
+	if (!strcmp(argv[1], "haptic")) {
+		unsigned ms = argc > 2 ? (unsigned)atoi(argv[2]) : 300;
+		return haptic_test(ms > 3000 ? 3000 : ms);
+	}
 	if (!strcmp(argv[1], "i2c") && argc >= 4) {
 		if (qi2c_init())
 			return 1;

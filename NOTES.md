@@ -210,6 +210,16 @@
   also installs plugins/SweetAudio.driver (same artifact as adspd); AUDIO_FW=DIR copies adsp/ dsp/ acdb/ into
   /private/var/local/fw (simplest source: scp -O -r root@192.168.7.2:/var/local/fw/{adsp,dsp,acdb} DIR/); adds
   org.sweet.adspd when adspd + plug-in + adsp.mdt + adsp_avs_config.acdb are in (ADSPD_JOB=0 off, ADSPD_ATT=DB).
+- **Step 5, vibration (written 2026-12-01, not run yet):** stock DT `awinic_haptic@5a` ("awinic,haptic_nv", Moto
+  driver drivers/misc/awinic/aw862x in LineageOS android_kernel_motorola_sm6375), same I2C bus as the amps, reset
+  gpio102 (active high), irq gpio87, alt address 0x58, DT props aw8622x_vib_* (f0_pre 235.0 Hz, drv1 0x7f, drv2 0x36).
+  Observed earlier: 0x5a did not answer `adspd amp` - guess: held in reset (gpio102 low). phone/audio/haptic.c:
+  reset pulse, chip id (0x00 = AW8622x, EFRD9 & 0x41 tells AW86223 / AW86224-5), Moto's init with the DT values,
+  CONT mode only (f0 tracking, no RAM waveforms, no f0 calibration). `adspd haptic [MS]` tests it. Plug-in: the
+  "Actuator" samples (mono 48 kHz, non-silent blocks only) go to /private/var/run/sweet-haptic.sock; serve logs the
+  first 20 and turns them into motor on/off (block length + 10 ms, at least 20 ms). Off: ADSPD_HAPTIC=0 or
+  /var/local/haptic.off. Unknown: whether iOS plays on the Actuator at all here (ios-topaz says only when the
+  identity says closed-loop haptics).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
