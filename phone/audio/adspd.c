@@ -1016,7 +1016,14 @@ static void aw_stop(unsigned a)
  * can touch it, HLOS (XNU, /dev/pmem) must not - until the next reboot.
  */
 #define AUDIO_HEAP_PA	0xa2000000ull
-#define AUDIO_HEAP_SIZE	0x00800000ull
+#define AUDIO_HEAP_MAX	0x00800000ull
+/*
+ * How much of it the audio PD gets: Android's libadsprpc asks for 3 MB for the audio static PD (quic/fastrpc
+ * fastrpc_apps_user.c: memlen = 3 * 1024 * 1024) and the downstream kernel hands the DSP that much of the pool;
+ * upstream Linux hands over the whole reserved region. Runs 5-9 gave 8 MB. TONE_HEAP_MB overrides (default 3).
+ */
+static uint64_t audio_heap_size = 0x300000ull;
+#define AUDIO_HEAP_SIZE	audio_heap_size
 #define VMID_HLOS	3
 #define VMID_LPASS	22
 #define VMID_ADSP_HEAP	37
@@ -1599,11 +1606,25 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 	(void)v_macro;
 
 	/* 0a. the audio PD (run 5) */
+	{
+		const char *hm = getenv("TONE_HEAP_MB");
+		if (hm && atoi(hm) >= 1 && atoi(hm) <= 8)
+			audio_heap_size = (uint64_t)atoi(hm) << 20;
+	}
 	if (!getenv("TONE_NO_AUDIOPD")) {
 		int r = start_audiopd();
 		printf("tone: audio PD %s\n", r ? "NOT started (see above)" : "started");
 		service(5000);		/* its calls to the listener, if any, show here */
 		printf("tone: listener served %d calls so far\n", lst_calls);
+		/* run 9: everything loaded, AFE/ASM/ADM still silent 5 s later - watch whether ASM wakes up later */
+		for (int i = 0; i < 8; i++) {
+			uint32_t h0 = 0;
+			if (apr_cmd(APR_SVC_ASM, 0, (TONE_SESSION << 8) | 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &h0, 4, 0) >= 0) {
+				printf("tone: ASM answers %d s after the audio PD\n", 5 + 3 * i);
+				break;
+			}
+			service(1000);
+		}
 	}
 
 	/*

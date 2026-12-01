@@ -148,6 +148,12 @@
   method 8 (ftell) x3, unhandled** -> refused; nothing more. AFE etc. still silent. Run 9: ftell, flen, rewind,
   feof, ferror, clearerr, fgetpos, fsetpos, fgets, print_string (logged as "dsp:"), fileExists, getenv (not set);
   unhandled calls are named.
+- **Run 9 (`tone9.txt`):** adsp_avs_config.acdb read completely (512 bytes, then EOF), mmecns + fluence_voiceplus
+  modules read, testsig/custom_*_ecns not found as before; 88 listener calls, **no unhandled calls**. AFE/ASM/ADM
+  still silent. Upstream Linux on SM6115-class boards (e.g. Arduino UNO Q, github dbirks/game-narrator#24) gets APR
+  services with only remoteproc + pd-mapper + PDR, no audiopd daemon - so the audio PD may not need us there.
+  Run 10: heap 3 MB like Android's libadsprpc (memlen 3 MB for the audio static PD; runs 5-9 gave the whole 8 MB;
+  TONE_HEAP_MB), and ASM probed every ~3 s for 24 s after the audio PD start.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
