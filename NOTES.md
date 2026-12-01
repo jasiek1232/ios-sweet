@@ -112,6 +112,11 @@
   zeroes + hyp-assigns 0xa2000000 + 8 MB to VMIDs 22/37 RWX (SCM 0x42000C16, args 4-7 via x5, as qcom_scm_assign_mem),
   identity SMR for SID 0xa3, and sends INIT_CREATE_STATIC (handle 1, sc 0x08030000, ctx 0x11) "audiopd" with the
   heap page (Linux fastrpc_init_create_static_process layout; addresses | 3 << 32). TONE_NO_AUDIOPD=1 skips it.
+- **Step 3b run 5 (`tone5.txt`):** FastRPC channel opened (rcid 3); **hyp-assign of 0xa2000000 + 8 MB to VMs 22/37:
+  x0 0 x1 0 (ok)**; SMR6 -> CB5 for SID 0xa3 ok. INIT_CREATE_STATIC answered in 81 ms with a 24-byte response
+  (ctx 0x11, retval **0x80000450 = AEE_EBADPID** "Bad PID from HLOS", then 0, 0, 2 = invoke_rsp v2: flags,
+  early-wake, version 2). The rest as run 4 (no AFE/ASM/ADM answers). No crash, no reset. Run 6: inbuf pgid =
+  adspd's pid (downstream: the daemon's tgid, message pid 0); on AEE_EBADPID again, the pid in the message too.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

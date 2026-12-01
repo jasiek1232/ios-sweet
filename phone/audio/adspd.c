@@ -1066,6 +1066,10 @@ static int heap_assign(void)
 	return x[0] == 0 && x[1] == 0 ? 0 : -1;
 }
 
+#define AEE_EBADPID	0x80000450	/* quic/fastrpc AEEStdErr.h: DSP_AEE_EOFFSET + 0x50, "Bad PID from HLOS" */
+
+static int create_static(int32_t pgid, int32_t msg_pid);
+
 static int start_audiopd(void)
 {
 	frpc_ch = link_chan_open(FRPC_CHANNEL, frpc_rx, 5000);
@@ -1081,6 +1085,20 @@ static int start_audiopd(void)
 		return -1;
 	if (smmu_identity(FRPC_SID, 0))
 		return -1;
+	/*
+	 * Run 5: client id 0 in both places -> 0x80000450 AEE_EBADPID. Downstream adsprpc sends inbuf.pgid = the
+	 * daemon's tgid with a zero message pid (KERNEL_MSG_WITH_ZERO_PID); upstream a non-zero client id. Try that,
+	 * then the pid in the message too.
+	 */
+	int32_t pid = (int32_t)getpid();
+	int r = create_static(pid, 0);
+	if (r == (int)AEE_EBADPID)
+		r = create_static(pid, pid);
+	return r ? -1 : 0;
+}
+
+static int create_static(int32_t pgid, int32_t msg_pid)
+{
 
 	/*
 	 * The argument buffer (fastrpc_get_args): 3 remote args { pv, len }, 3 invoke bufs { num, pgidx }, 3 phy pages
@@ -1089,7 +1107,7 @@ static int start_audiopd(void)
 	 */
 	enum { NARG = 3, META = NARG * (16 + 8 + 16) + 16 * 8 + 64 * 4 + 4 };
 	static const char name[] = "audiopd";
-	struct { int32_t client_id; uint32_t namelen, pageslen; } inbuf = { 0, sizeof(name), 1 };
+	struct { int32_t client_id; uint32_t namelen, pageslen; } inbuf = { pgid, sizeof(name), 1 };
 	struct { uint64_t addr, size; } heap = { AUDIO_HEAP_PA, AUDIO_HEAP_SIZE };
 	const void *argp[NARG] = { &inbuf, name, &heap };
 	uint32_t argl[NARG] = { sizeof(inbuf), sizeof(name), sizeof(heap) };
@@ -1111,11 +1129,11 @@ static int start_audiopd(void)
 
 	/* struct fastrpc_msg: client id 0 (kernel), tid, ctx = id << 4 | USER_PD, handle 1 (init), sc, addr, size */
 	struct { int32_t client_id, tid; uint64_t ctx; uint32_t handle, sc; uint64_t addr, size; } __attribute__((packed))
-		msg = { 0, 1, (1u << 4) | 1, 1, (8u << 24) | (3u << 16) /* FASTRPC_SCALARS(INIT_CREATE_STATIC, 3, 0) */,
+		msg = { msg_pid, msg_pid ? msg_pid : 1, (1u << 4) | 1, 1, (8u << 24) | (3u << 16) /* FASTRPC_SCALARS(INIT_CREATE_STATIC, 3, 0) */,
 			FRPC_BUF_PA | FRPC_SID_BITS, 4096 };
 	frpc_got = 0;
-	printf("[%6llu] fastrpc: > create static process \"%s\" (heap %#llx + %#llx, args at %#llx, %u bytes)\n",
-	       (unsigned long long)link_ms(), name, (unsigned long long)AUDIO_HEAP_PA, (unsigned long long)AUDIO_HEAP_SIZE,
+	printf("[%6llu] fastrpc: > create static process \"%s\" (pgid %d, message pid %d, heap %#llx + %#llx, args at "
+	       "%#llx, %u bytes)\n", (unsigned long long)link_ms(), name, pgid, msg_pid, (unsigned long long)AUDIO_HEAP_PA, (unsigned long long)AUDIO_HEAP_SIZE,
 	       (unsigned long long)FRPC_BUF_PA, off);
 	if (link_chan_send(frpc_ch, &msg, sizeof(msg)))
 		return -1;
@@ -1127,8 +1145,9 @@ static int start_audiopd(void)
 		return -1;
 	}
 	printf("fastrpc: audiopd create -> ctx %#llx retval %d (%#x)%s\n", (unsigned long long)frpc_rctx, frpc_ret,
-	       (uint32_t)frpc_ret, frpc_ret ? "" : " - audio PD started");
-	return frpc_ret ? -1 : 0;
+	       (uint32_t)frpc_ret, frpc_ret == 0 ? " - audio PD started" : (uint32_t)frpc_ret == AEE_EBADPID ?
+	       " AEE_EBADPID" : "");
+	return frpc_ret;
 }
 
 /* ---- the tone */
