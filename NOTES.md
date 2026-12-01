@@ -94,6 +94,13 @@
   param header v3 with instance id) set-param commands and silently drops some V1 ones.
   Run 3: DCODEC vote only (retried for 15 s if silent), set-param tries V1 then V2/V3 (SVC 0x100FC, PORT 0x100FA)
   and keeps what answers, SMR for exactly 0xa1 (mask 0) and addresses with 1 << 32 (SID bits).
+- **Step 3b run 3 (`tone3.txt`):** DCODEC vote answered in 35 ms (handle 0x17). LPI CFG written and read back:
+  gpio10/11 0xc01 -> 0xc4, gpio12/13 0x401 -> 0xc8 (no hang). Clock set: **no answer to V1 (0x100f3) nor V2
+  (0x100fc)**; devote no answer. So AFE answers only the HW vote. Guess: AFE/ASM/ADM live in msm/adsp/audio_pd and
+  that PD is not up (the vote is served by the root PD). Upstream Linux APR waits for PDR to report audio_pd UP; on
+  downstream Qualcomm, `audioadsprpcd audiopd adsp` (FastRPC static process "audiopd" with a heap from apps) may be
+  what starts it. Run 4: registers a servreg listener for msm/adsp/audio_pd (notifier 0x42 at 5:3, acks state
+  indications), then probes ASM (unmap handle 0), ADM (close COPP on 0x1002) and core (versions), then as run 3.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

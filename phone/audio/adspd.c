@@ -34,6 +34,7 @@
 #include "link.h"
 #include "pdmapper.h"
 #include "qi2c.h"
+#include "qmi.h"
 
 #define ADSP_HOST	2
 #define ADSP_IPCC	3		/* IPCC client LPASS */
@@ -340,6 +341,77 @@ static int boot_adsp(void)
 
 static int pdmapper_up;
 
+/*
+ * Service registry notifier (QMI service 0x42, Linux drivers/soc/qcom/pdr_interface.c): whether a protection domain
+ * of the ADSP is up. Upstream Linux's APR registers as a listener for "avs/audio"'s domain msm/adsp/audio_pd and only
+ * talks to AFE/ASM/ADM once that says UP. We register too, print the state and ack every state change.
+ */
+#define SERVREG_NOTIFIER	0x42
+#define SERVREG_PORT		0x20		/* our QRTR port as its client */
+#define SERVREG_REGISTER_LISTENER	0x20
+#define SERVREG_STATE_UPDATED		0x22
+#define SERVREG_SET_ACK			0x23
+static uint32_t sr_node = 0xffffffff, sr_port;
+static volatile uint32_t sr_answers, sr_state = 0xffffffff;
+static uint16_t sr_txn = 1;
+
+static const char *sr_name(uint32_t st)
+{
+	return st == 0x1fffffff ? "UP" : st == 0x0fffffff ? "DOWN" : st == 0x2fffffff ? "EARLY_DOWN" :
+	       st == 0x7fffffff ? "UNINIT" : "?";
+}
+
+static void servreg_send(uint16_t id, const char *path, int with_txn, uint16_t txn)
+{
+	struct qmi_buf q;
+	qmi_start(&q, QMI_REQUEST, sr_txn++, id);
+	if (id == SERVREG_REGISTER_LISTENER) {
+		qmi_tlv_u8(&q, 0x01, 1);				/* enable */
+		qmi_tlv(&q, 0x02, path, (uint16_t)strlen(path));	/* service_path (QMI string: no length byte) */
+	} else {
+		qmi_tlv(&q, 0x01, path, (uint16_t)strlen(path));
+		if (with_txn)
+			qmi_tlv(&q, 0x02, &txn, 2);
+	}
+	qrtr_send(QRTR_TYPE_DATA, SERVREG_PORT, sr_node, sr_port, q.b, (uint32_t)qmi_finish(&q));
+}
+
+static void servreg_handle(const uint8_t *d, uint32_t n)
+{
+	struct qmi_msg m;
+	if (qmi_parse(d, n, &m))
+		return;
+	if (m.type == QMI_RESPONSE && m.id == SERVREG_REGISTER_LISTENER) {
+		uint16_t l;
+		const uint8_t *r = qmi_get(&m, 0x02, &l);
+		uint32_t st = 0xffffffff;
+		qmi_get_u32(&m, 0x10, &st);
+		printf("[%6llu] servreg: listener registered: result %u error %u, current state %#x %s\n",
+		       (unsigned long long)link_ms(), r && l >= 4 ? r[0] | r[1] << 8 : 0xffff,
+		       r && l >= 4 ? r[2] | r[3] << 8 : 0xffff, st, sr_name(st));
+		sr_state = st;
+		sr_answers++;
+	} else if (m.type == QMI_INDICATION && m.id == SERVREG_STATE_UPDATED) {
+		uint32_t st = 0xffffffff;
+		uint16_t l, txn = 0;
+		qmi_get_u32(&m, 0x01, &st);
+		const uint8_t *path = qmi_get(&m, 0x02, &l);
+		const uint8_t *t = qmi_get(&m, 0x03, &(uint16_t){ 0 });
+		char pth[65] = { 0 };
+		if (path)
+			memcpy(pth, path, l < 64 ? l : 64);
+		if (t)
+			memcpy(&txn, t, 2);
+		printf("[%6llu] servreg: %s is now %#x %s (transaction %u) - acking\n", (unsigned long long)link_ms(), pth,
+		       st, sr_name(st), txn);
+		sr_state = st;
+		servreg_send(SERVREG_SET_ACK, pth, 1, txn);
+	} else {
+		printf("[%6llu] servreg: < type %u id %#x\n", (unsigned long long)link_ms(), m.type, m.id);
+		qmi_dump(&m);
+	}
+}
+
 static void qrtr_cb(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
 {
 	uint32_t w[5] = { 0 };
@@ -349,6 +421,10 @@ static void qrtr_cb(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
 			qrtr_resume_tx(h);
 		if (h->dst_port == PDMAPPER_PORT) {
 			pdmapper_handle(h, d, n);
+			return;
+		}
+		if (h->dst_port == SERVREG_PORT) {
+			servreg_handle(d, n);
 			return;
 		}
 		printf("qrtr: < DATA %u:%x -> %u:%x, %u bytes\n", h->src_node, h->src_port, h->dst_node, h->dst_port, n);
@@ -364,6 +440,10 @@ static void qrtr_cb(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
 			pdmapper_up = 1;
 	} else if (w[0] == QRTR_TYPE_NEW_SERVER) {
 		printf("qrtr:   server service %#x instance %#x at %u:%x\n", w[1], w[2], w[3], w[4]);
+		if (w[1] == SERVREG_NOTIFIER) {
+			sr_node = w[3];
+			sr_port = w[4];
+		}
 	}
 }
 
@@ -940,6 +1020,33 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 	 */
 	(void)h_macro;
 	(void)v_macro;
+
+	/*
+	 * 0. Run 3: AFE answers the HW vote but no set-param (V1 or V2), DEVICE_STOP or devote. Is the audio PD up?
+	 * Ask the service registry, and see which APR services answer at all (harmless commands, errors expected).
+	 */
+	if (sr_node != 0xffffffff) {
+		servreg_send(SERVREG_REGISTER_LISTENER, "msm/adsp/audio_pd", 0, 0);
+		uint64_t end = link_ms() + 3000;
+		while (link_ms() < end && !sr_answers)
+			service(20);
+		if (!sr_answers)
+			printf("servreg: no answer from the notifier at %u:%x\n", sr_node, sr_port);
+		service(1000);		/* a state change it may send right after */
+	} else {
+		printf("servreg: the ADSP announced no notifier (service 0x42)\n");
+	}
+	{
+		uint32_t h0 = 0;
+		int r = apr_cmd(APR_SVC_ASM, 0, (TONE_SESSION << 8) | 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &h0, 4, 0);
+		printf("probe: ASM (unmap handle 0): %s\n", r < 0 ? "NO ANSWER" : "answers");
+		r = apr_cmd(APR_SVC_ADM, AFE_PORT_SEC_MI2S_RX, 0, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, 0);
+		printf("probe: ADM (close COPP on %#x): %s\n", AFE_PORT_SEC_MI2S_RX, r < 0 ? "NO ANSWER" : "answers");
+		got_versions = 0;
+		apr_send(APR_SVC_ADSP_CORE, AVCS_GET_VERSIONS, NULL, 0);
+		service(1000);
+		printf("probe: core (versions): %s\n", got_versions ? "answers" : "NO ANSWER");
+	}
 	for (int i = 0; i < 6 && !v_dcodec; i++) {
 		apr_timeout_ms = 2500;
 		if (afe_vote(AFE_HW_DCODEC_BLOCK, &h_dcodec) == 0)
