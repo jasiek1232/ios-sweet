@@ -452,7 +452,12 @@ static void qrtr_cb(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
 #define APR_DOMAIN_ADSP		4
 #define APR_DOMAIN_APPS		5
 #define APR_SVC_ADSP_CORE	3
-#define APR_HDR_FIELD_SEQ	0x0150		/* msg type 1 (SEQ_CMD) << 8 | header 5 words << 4 | version 0 */
+/*
+ * msg type 2 (SEQ_CMD) << 8 | header 5 words << 4 | version 0 = 0x250 (Linux apr.h APR_SEQ_CMD_HDR_FIELD; types:
+ * 0 event, 1 CMD_RSP, 2 SEQ_CMD, 3 NSEQ_CMD). Runs 1-11 sent 0x150 = type 1, a *response*: the core service and the
+ * AFE HW vote answered anyway, AFE/ASM/ADM dropped every one of them (run 11: AVS state 5 = up, still silent).
+ */
+#define APR_HDR_FIELD_SEQ	0x0250
 #define APR_BASIC_RSP_RESULT	0x000110E8u
 #define AVCS_GET_VERSIONS	0x00012905u
 #define AVCS_GET_VERSIONS_RSP	0x00012906u

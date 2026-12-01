@@ -159,6 +159,11 @@
   apr_tal_rpmsg.c, q6core.c, q6afe.c) - fetched to the session scratchpad (not in git). q6core: GET_STATE param
   non-zero = ready, **5 = ADSP_MODULES_READY_AVS_STATE** ("ADSP state up with all modules loaded"); we always
   stopped at 1. Run 11: poll GET_STATE for 20 s after the audio PD start and print each change.
+- **Run 11 (`tone11.txt`): ADSP state 5 (AVS up, all modules loaded) ~5 s after the audio PD start** (first poll),
+  AFE/ASM/ADM still silent. **Root cause found (my bug since step 2): adspd's APR hdr_field was 0x150 = message type 1
+  (CMD_RSP), not 0x250 = type 2 (SEQ_CMD)** (Linux apr.h: 0 event, 1 cmd_rsp, 2 seq_cmd, 3 nseq_cmd). Core and the
+  AFE HW vote answered anyway; the AFE/ASM/ADM dispatchers drop "responses". Fixed for run 12 (everything else as
+  run 11: audio PD + listener, then the full tone path for the first time).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
