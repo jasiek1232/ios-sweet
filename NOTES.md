@@ -125,6 +125,29 @@
   adsp_listener init2 -> next2 loop (driven from link_idle); serves apps_remotectl open/close, apps_std
   fopen_with_env/fread/fseek/fclose/fflush/stat from /var/local/fw/{dsp/adsp,dsp,adsp,acdb}, logs and refuses the
   rest (apps_mem too). Needs the dsp partition's files on the phone in /var/local/fw/dsp.
+- **Step 3b run 7 (`tone7.txt`, 2026-12-01): listener works.** dsp_b.img copied to the phone's /var/local/fw/dsp
+  (adsp/ + cdsp/, 15 MB). remotectl open "adsp_default_listener" -> handle 0xb090c920, register 0, init2 0. The audio
+  PD then made 66 calls in ~5 s: opened apps_std twice; fopen ADSP_LIBRARY_PATH remote_heap_config.so (not found),
+  **ADSP_AVS_CFG_PATH adsp_avs_config.acdb (NOT FOUND - vendor partition, inside super, not backed up)**,
+  fluence_voiceplus_module.so.1 + mmecns_module.so.1 (served, read), testsig-0xf93e9c92.so / testsig.so (not found,
+  normal), custom_{sm,dm,qm}_ecns_{1,2}.so.1 (not found). No UNHANDLED calls, nothing after ~5 s. AFE/ASM/ADM still
+  silent. Guess: AVS needs adsp_avs_config.acdb (Android: /vendor/etc/acdbdata/). Next: get it (and aw882xx_acf.bin)
+  from Motorola's stock firmware for the phone's exact build (fingerprint from `fastboot getvar all`), extract from
+  super (simg2img + lpunpack + vendor image), copy to /var/local/fw/acdb. Asked Jan for the getvar output.
+- **Phone build (fastboot getvar, Jan 2026-12-01):** XT2245-1, carrier reteu, fingerprint
+  motorola/miami_ge/miami:14/U1SSMS34.31-64-10-14/c23a1-f8501:user/release-keys, QC LA.UM.9.16.r1-14900-MANNAR.QSSI14.0,
+  baseband M6375_HI434_29.494.01.136R. Stock package: lolinet .../lenomola/2022/miami/official/RETEU/ (not checked
+  from here) or Motorola Rescue and Smart Assistant.
+- **Vendor files (Jan, 2026-12-01):** package XT2245-1_MIAMI_RETEU_14_U1SSMS34.31-64-10-10 (one build before the
+  phone's -10-14) from lolinet; super sparse chunks -> simg2img -> lpunpack vendor_a (ext4/erofs, mounted) ->
+  /vendor/etc/acdbdata/{adsp_avs_config,General,Global,Speaker,Handset,Headset,Bluetooth,Hdmi}_cal.acdb and
+  **/vendor/firmware/aw882xx_pid_2113_acf.bin** (the amp register file for chip id 0x2113). Init: `service
+  vendor.audioadsprpcd_audiopd /vendor/bin/audioadsprpcd audiopd`. On Jan's VM: ~/fw/audio/acdb/*.acdb,
+  ~/fw/audio/aw882xx_pid_2113_acf.bin, ~/fw/backup/vendor_a-U1SSMS34.31-64-10-10.img; phone: /var/local/fw/acdb/.
+- **Run 8 (`tone8.txt`):** fopen ADSP_AVS_CFG_PATH adsp_avs_config.acdb -> served; fread 512; then **apps_std
+  method 8 (ftell) x3, unhandled** -> refused; nothing more. AFE etc. still silent. Run 9: ftell, flen, rewind,
+  feof, ferror, clearerr, fgetpos, fsetpos, fgets, print_string (logged as "dsp:"), fileExists, getenv (not set);
+  unhandled calls are named.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

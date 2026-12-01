@@ -1333,6 +1333,73 @@ static uint32_t lst_handle(uint32_t handle, uint32_t sc, int nin, struct iob *in
 	}
 	if (handle == 1 && method == 2)					/* fflush */
 		return 0;
+	/* run 8: after reading 512 bytes of adsp_avs_config.acdb the DSP called ftell; the rest of the small ones too */
+	FILE *f1 = handle == 1 && p0 && p0[0] < 64 ? lst_fd[p0[0]] : NULL;
+	if (handle == 1 && (method == 8 || method == 10 || method == 11 || method == 12 || method == 13 ||
+			    method == 14 || method == 6 || method == 7 || method == 20)) {
+		if (!f1)
+			return AEE_HLOS_EBADPARM;
+		if (method == 8) {						/* ftell(fd) -> int */
+			OUT(0, 4);
+			int32_t pos = (int32_t)ftell(f1);
+			memcpy(out[0].p, &pos, 4);
+		} else if (method == 10) {					/* flen(fd) -> u64 */
+			OUT(0, 8);
+			long cur = ftell(f1);
+			fseek(f1, 0, SEEK_END);
+			uint64_t len = (uint64_t)ftell(f1);
+			fseek(f1, cur, SEEK_SET);
+			memcpy(out[0].p, &len, 8);
+		} else if (method == 11) {					/* rewind */
+			rewind(f1);
+		} else if (method == 12 || method == 13) {			/* feof / ferror -> int */
+			OUT(0, 4);
+			int32_t v = method == 12 ? (feof(f1) ? 1 : 0) : (ferror(f1) ? 1 : 0);
+			memcpy(out[0].p, &v, 4);
+		} else if (method == 14) {					/* clearerr */
+			clearerr(f1);
+		} else if (method == 6 && in[0].s >= 8) {			/* fgetpos(fd, posLen) -> posLenReq, pos */
+			int64_t pos = ftell(f1);
+			uint32_t req = 8;
+			OUT(0, 4);
+			OUT(1, p0[1]);
+			memcpy(out[0].p, &req, 4);
+			memcpy(out[1].p, &pos, p0[1] < 8 ? p0[1] : 8);
+		} else if (method == 7 && nin >= 2 && in[1].s >= 8) {		/* fsetpos(fd, pos) */
+			int64_t pos;
+			memcpy(&pos, in[1].p, 8);
+			if (fseek(f1, (long)pos, SEEK_SET))
+				return AEE_HLOS_EFAILED;
+		} else if (method == 20 && in[0].s >= 8) {			/* fgets(fd, bufLen) -> bEOF, buf */
+			OUT(0, 4);
+			OUT(1, p0[1]);
+			int32_t eof = fgets((char *)out[1].p, (int)p0[1], f1) == NULL;
+			memcpy(out[0].p, &eof, 4);
+		} else {
+			return AEE_HLOS_EBADPARM;
+		}
+		return 0;
+	}
+	if (handle == 1 && method == 15 && nin >= 2) {			/* print_string: the DSP's own messages */
+		printf("dsp: %s\n", bufstr(&in[1]));
+		return 0;
+	}
+	if (handle == 1 && method == 22 && nin >= 2) {			/* fileExists(path) -> bool */
+		char found[256];
+		FILE *f = lst_open(bufstr(&in[1]), found, sizeof(found));
+		OUT(0, 1);
+		out[0].p[0] = f ? 1 : 0;
+		printf("listener: exists \"%s\" -> %s\n", bufstr(&in[1]), f ? found : "no");
+		if (f)
+			fclose(f);
+		return 0;
+	}
+	if (handle == 1 && method == 16 && nin >= 2 && in[0].s >= 8) {	/* getenv(name) -> not set */
+		OUT(0, 4);
+		OUT(1, p0[1]);
+		printf("listener: getenv \"%s\" -> not set\n", bufstr(&in[1]));
+		return AEE_HLOS_EFAILED;
+	}
 	if (handle == 1 && method == 31 && nin >= 2) {			/* stat(path) */
 		char found[256];
 		const char *name = bufstr(&in[1]);
@@ -1351,7 +1418,14 @@ static uint32_t lst_handle(uint32_t handle, uint32_t sc, int nin, struct iob *in
 		return 0;
 	}
 	/* anything else: show it and refuse */
-	printf("listener: UNHANDLED call handle %u method %u (sc %#x, %d in, %d out):", handle, method, sc, nin, nout);
+	static const char *const std_names[] = { "fopen", "freopen", "fflush", "fclose", "fread", "fwrite", "fgetpos",
+		"fsetpos", "ftell", "fseek", "flen", "rewind", "feof", "ferror", "clearerr", "print_string", "getenv",
+		"setenv", "unsetenv", "fopen_with_env", "fgets", "get_search_paths_with_env", "fileExists", "fsync",
+		"fremove", "fdopen_decrypt", "opendir", "closedir", "readdir", "mkdir", "rmdir", "stat", "ftrunc",
+		"frename", "fopen_fd", "fclose_fd", "fopen_with_env_fd" };
+	printf("listener: UNHANDLED call handle %u method %u%s%s (sc %#x, %d in, %d out):", handle, method,
+	       handle == 1 && method < sizeof(std_names) / sizeof(std_names[0]) ? " apps_std_" : "",
+	       handle == 1 && method < sizeof(std_names) / sizeof(std_names[0]) ? std_names[method] : "", sc, nin, nout);
 	for (int i = 0; i < nin; i++) {
 		printf(" [%u:", in[i].s);
 		for (uint32_t j = 0; j < in[i].s && j < 24; j++)
