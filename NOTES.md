@@ -190,6 +190,13 @@
   listener); path_start (vote, pins, clock, port, amp at -DB (default 6), ASM/ADM, run) on the first non-silent
   data, 16 x 10 ms buffers with 6 queued, silence when the ring is empty, backlog > 300 ms dropped to 100 ms (900 ms
   allowed while starting), path_stop after 10 s of silence. `adspd tone` now uses the same path_start/path_stop.
+- **Step 4a run (Jan, 2026-12-01 ~18:55, `serve1.txt`): iOS SOUND ON THE SPEAKER.** SweetAudio.driver + VirtualAudio
+  back on: mediaserverd stable (pid 28 unchanged over 20 s). `adspd serve` by hand: path started on the first
+  sound, 100 buffers/s, 0 errors for 100 s, stopped after 10 s silence, restarted cleanly 5 s later. Jan: "perfect
+  except about half a second of silence" after a pause = my backlog limit: the restart took ~0.45 s, then
+  >300 ms backlog was dropped to 100 ms (dropped 24896 -> 43648 frames at the 2nd start) - the start of the sound
+  was thrown away. Step 4b: never drop late sound (only > 900 ms); catch up by skipping zero frames while > 50 ms
+  waits; after 5 s silence only the amp is muted (HMUTE), the path stops after 120 s. Boot job not added yet.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

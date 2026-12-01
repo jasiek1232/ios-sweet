@@ -771,7 +771,7 @@ static int afe_vote(uint32_t block, uint32_t *handle)
 	int r = apr_cmd(APR_SVC_AFE, 0, block, AFE_CMD_HW_VOTE, &v, sizeof(v), AFE_CMD_RSP_HW_VOTE);
 	apr_timeout_ms = 2000;
 	*handle = r ? 0 : rsp_w[0];
-	printf("tone: LPASS core HW vote, block %u: %s (handle %#x)\n", block, r ? "FAILED" : "ok", *handle);
+	printf("audio: LPASS core HW vote, block %u: %s (handle %#x)\n", block, r ? "FAILED" : "ok", *handle);
 	return r;
 }
 
@@ -811,7 +811,7 @@ static int afe_svc_param(uint32_t module, uint32_t param, const void *data, uint
 		uint32_t hdr[4] = { n, 0, 0, 0 };	/* payload size, address lsw/msw, handle: in band */
 		memcpy(b, hdr, 16);
 		int r = apr_cmd(APR_SVC_AFE, 0, 1024, v3 ? AFE_SVC_CMD_SET_PARAM_V2 : AFE_SVC_CMD_SET_PARAM, b, 16 + n, 0);
-		printf("tone: AFE svc set-param %s (module %#x param %#x): %s\n", v3 ? "V2 (v3 header)" : "V1", module, param,
+		printf("audio: AFE svc set-param %s (module %#x param %#x): %s\n", v3 ? "V2 (v3 header)" : "V1", module, param,
 		       r < 0 ? "no answer" : r ? "error" : "ok");
 		if (r == 0) {
 			afe_new = v3;
@@ -840,7 +840,7 @@ static int afe_port_param(uint16_t port, uint32_t module, uint32_t param, const 
 			memcpy(b + 4, addr, 12);
 			r = apr_cmd(APR_SVC_AFE, 0, port, AFE_PORT_CMD_SET_PARAM_V2, b, 16 + n, 0);
 		}
-		printf("tone: AFE port %#x set-param %s (module %#x param %#x): %s\n", port, v3 ? "V3" : "V2", module, param,
+		printf("audio: AFE port %#x set-param %s (module %#x param %#x): %s\n", port, v3 ? "V3" : "V2", module, param,
 		       r < 0 ? "no answer" : r ? "error" : "ok");
 		if (r == 0) {
 			afe_new = v3;
@@ -861,7 +861,7 @@ static int mi2s_clock(uint32_t hz)
 	memcpy(c + 12, ar, 4);
 	memcpy(c + 16, &en, 4);
 	int r = afe_svc_param(AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, c, sizeof(c));
-	printf("tone: SEC MI2S bit clock %u Hz: %s\n", hz, r ? "FAILED" : "ok");
+	printf("audio: SEC MI2S bit clock %u Hz: %s\n", hz, r ? "FAILED" : "ok");
 	return r;
 }
 
@@ -1816,23 +1816,30 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
  * The audio server's plug-in (SweetAudio.driver, phone/audio/sweet_audio_plugin.c, after HackiOS's RedwoodAudio)
  * sends what iOS mixed for the speaker - 48 kHz, 16-bit, stereo - as datagrams to SWEET_AUDIO_SOCKET. Here they go
  * into a ring (1 s), and from it into the DSP stream: SRV_BUFS buffers of 10 ms, SRV_INFLIGHT of them queued
- * (writes go out as the DSP hands buffers back; when the ring is empty, silence). The path is started when sound
- * arrives and stopped after SRV_IDLE_MS of nothing but silence (or nothing at all). Both sides run at "48 kHz" by
- * different clocks (the plug-in's mach time, the DSP's LPASS): the ring absorbs the drift; beyond 300 ms of backlog
- * the oldest is dropped.
+ * (writes go out as the DSP hands buffers back; when the ring is empty, silence).
+ *
+ * Run 4a (2026-12-01, serve1.txt): "perfect except about half a second of silence" after a pause - the path took
+ * ~0.45 s to start, the sound piled up meanwhile, and the 300 ms backlog limit then threw its first ~0.4 s away. Now:
+ *   - the path stays up much longer: after SRV_MUTE_MS of silence only the amp is muted (unmuted again within a
+ *     poll round), after SRV_STOP_MS everything is stopped (DSP port, stream, amp powered down);
+ *   - sound is never thrown away for being late (only beyond 900 ms, when the ring would overflow): latency is
+ *     won back by skipping digital silence (zero frames) while more than SRV_CATCHUP frames wait.
+ * Both sides run at "48 kHz" by different clocks (the plug-in's mach time, the DSP's LPASS): the same skipping
+ * absorbs the drift.
  */
 #define SWEET_AUDIO_SOCKET	"/private/var/run/sweet-audio.sock"
 #define SRV_FRAMES		480			/* 10 ms */
 #define SRV_BUFS		16
 #define SRV_INFLIGHT		6
-#define SRV_IDLE_MS		10000
+#define SRV_MUTE_MS		5000
+#define SRV_STOP_MS		120000
+#define SRV_CATCHUP		2400			/* 50 ms */
 #define RING_FRAMES		48000
 
 static int srv_sock = -1;
 static uint32_t ring[RING_FRAMES];			/* one stereo frame per word */
 static volatile uint64_t ring_in, ring_out;		/* frames ever put in / taken out */
-static uint64_t srv_last_sound, srv_frames_in, srv_dropped;
-static int srv_playing;
+static uint64_t srv_last_sound, srv_frames_in, srv_dropped, srv_skipped;
 
 /* from the GLINK poll loop: everything the plug-in sent since, into the ring */
 static void sock_pump(void)
@@ -1852,15 +1859,9 @@ static void sock_pump(void)
 		if (nz)
 			srv_last_sound = link_ms();
 	}
-	/*
-	 * Playing: 300 ms behind -> drop down to 100 ms. Starting (the path takes ~0.6 s): keep up to 900 ms, so the
-	 * first sound plays late rather than not at all.
-	 */
-	uint64_t limit = srv_playing ? RING_FRAMES * 3 / 10 : RING_FRAMES * 9 / 10;
-	if (ring_in - ring_out > limit) {
-		uint64_t keep = srv_playing ? RING_FRAMES / 10 : limit;
-		srv_dropped += ring_in - ring_out - keep;
-		ring_out = ring_in - keep;
+	if (ring_in - ring_out > RING_FRAMES * 9 / 10) {	/* about to overwrite: the oldest goes */
+		srv_dropped += ring_in - ring_out - RING_FRAMES * 9 / 10;
+		ring_out = ring_in - RING_FRAMES * 9 / 10;
 	}
 }
 
@@ -1869,6 +1870,11 @@ static void idle_pump(void)
 	listener_pump();
 	if (srv_sock >= 0)
 		sock_pump();
+}
+
+static void amp_mute(int on)
+{
+	aw_upd(0x34, AW_SYSCTRL, on ? 0 : AW_HMUTE, on ? AW_HMUTE : 0);
 }
 
 static int serve(unsigned att_db)
@@ -1889,9 +1895,10 @@ static int serve(unsigned att_db)
 		perror("serve: " SWEET_AUDIO_SOCKET);
 		return 1;
 	}
-	printf("[%6llu] serve: waiting for sound on %s (amp -%u dB when playing)\n", (unsigned long long)link_ms(),
-	       SWEET_AUDIO_SOCKET, att_db);
-	int playing = 0, fails = 0;
+	printf("[%6llu] serve: waiting for sound on %s (amp -%u dB when playing; muted after %u s of silence, off "
+	       "after %u s)\n", (unsigned long long)link_ms(), SWEET_AUDIO_SOCKET, att_db, SRV_MUTE_MS / 1000,
+	       SRV_STOP_MS / 1000);
+	int playing = 0, muted = 0, fails = 0;
 	uint32_t sent = 0;
 	uint64_t started = 0, report = 0;
 	for (;;) {
@@ -1905,8 +1912,8 @@ static int serve(unsigned att_db)
 		if (!playing) {
 			if (srv_last_sound && now - srv_last_sound < 1000) {
 				if (path_start(16, att_db, 1) == 0) {
-					playing = srv_playing = 1;
-					fails = 0;
+					playing = 1;
+					muted = fails = 0;
 					sent = 0;
 					started = report = now;
 				} else if (++fails >= 3) {
@@ -1918,12 +1925,23 @@ static int serve(unsigned att_db)
 			}
 			continue;
 		}
-		/* keep SRV_INFLIGHT buffers queued: from the ring, the rest silence */
+		int quiet_ms = (int)(now - srv_last_sound);
+		if (muted && quiet_ms < SRV_MUTE_MS) {
+			amp_mute(0);
+			muted = 0;
+		}
+		/* keep SRV_INFLIGHT buffers queued: from the ring (silence skipped while behind), the rest silence */
 		while (sent - wdone < SRV_INFLIGHT) {
 			static uint32_t b[SRV_FRAMES];
-			uint32_t have = (uint32_t)(ring_in - ring_out), n = have < SRV_FRAMES ? have : SRV_FRAMES;
-			for (uint32_t i = 0; i < n; i++)
-				b[i] = ring[ring_out++ % RING_FRAMES];
+			uint32_t n = 0;
+			while (n < SRV_FRAMES && ring_out < ring_in) {
+				uint32_t f = ring[ring_out++ % RING_FRAMES];
+				if (f == 0 && ring_in - ring_out > SRV_CATCHUP) {
+					srv_skipped++;
+					continue;
+				}
+				b[n++] = f;
+			}
 			memset(b + n, 0, (SRV_FRAMES - n) * 4);
 			uint64_t pa = AUDIO_PA + (uint64_t)(sent % SRV_BUFS) * sizeof(b);
 			pm_wr(pa, b, sizeof(b));
@@ -1931,17 +1949,22 @@ static int serve(unsigned att_db)
 				break;
 			sent++;
 		}
-		if (now - report >= 10000) {
-			printf("[%6llu] serve: %llu s played, %u buffers done (%u errors), %llu frames in, %llu dropped\n",
-			       (unsigned long long)now, (unsigned long long)(now - started) / 1000, wdone, wdone_bad,
-			       (unsigned long long)srv_frames_in, (unsigned long long)srv_dropped);
+		if (now - report >= 10000 && !muted) {
+			printf("[%6llu] serve: %llu s up, %u buffers done (%u errors), %llu frames in, %llu silent skipped, "
+			       "%llu dropped, %llu waiting\n", (unsigned long long)now, (unsigned long long)(now - started) / 1000,
+			       wdone, wdone_bad, (unsigned long long)srv_frames_in, (unsigned long long)srv_skipped,
+			       (unsigned long long)srv_dropped, (unsigned long long)(ring_in - ring_out));
 			report = now;
 		}
-		if (now - srv_last_sound > SRV_IDLE_MS) {
+		if (!muted && quiet_ms > SRV_MUTE_MS) {
+			amp_mute(1);
+			muted = 1;
+		}
+		if (quiet_ms > SRV_STOP_MS) {
 			printf("[%6llu] serve: %u s of silence - stopping the speaker\n", (unsigned long long)now,
-			       SRV_IDLE_MS / 1000);
+			       SRV_STOP_MS / 1000);
 			path_stop();
-			playing = srv_playing = 0;
+			playing = 0;
 			srv_last_sound = 0;
 			ring_out = ring_in;
 		}
