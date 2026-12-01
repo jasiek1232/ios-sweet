@@ -101,6 +101,17 @@
   downstream Qualcomm, `audioadsprpcd audiopd adsp` (FastRPC static process "audiopd" with a heap from apps) may be
   what starts it. Run 4: registers a servreg listener for msm/adsp/audio_pd (notifier 0x42 at 5:3, acks state
   indications), then probes ASM (unmap handle 0), ADM (close COPP on 0x1002) and core (versions), then as run 3.
+- **Step 3b run 4 (`tone4.txt`):** servreg listener for msm/adsp/audio_pd: **result 0, state 0x1fffffff UP**.
+  ASM (unmap handle 0) and ADM (close COPP) **no answer**; core GET_VERSIONS answers (same 9 services); DCODEC vote
+  answers; LPI writes fine; clock set V1/V2 no answer. So: core + LPASS vote answer, AFE/ASM/ADM commands never.
+  Firmware jsn is "adspua" (user audio PD); DT qcom,msm_fastrpc: qcom,fastrpc-adsp-audio-pdr,
+  qcom,adsp-remoteheap-vmid <0x16 0x25>, adsprpc-mem = adsp_region 8 MB CMA (restrict-access), adsprpc compute cbs
+  SIDs 0xa3-0xa7. Guess (not proven): AFE/ASM/ADM run in the audio user PD, which Android's `audioadsprpcd audiopd adsp`
+  creates over FastRPC; servreg's UP is not proof it runs. Run 5: link.c now opens several channels
+  (link_chan_open/link_chan_send, NCHAN 4; wland unchanged in behaviour); adspd opens "fastrpcglink-apps-dsp",
+  zeroes + hyp-assigns 0xa2000000 + 8 MB to VMIDs 22/37 RWX (SCM 0x42000C16, args 4-7 via x5, as qcom_scm_assign_mem),
+  identity SMR for SID 0xa3, and sends INIT_CREATE_STATIC (handle 1, sc 0x08030000, ctx 0x11) "audiopd" with the
+  heap page (Linux fastrpc_init_create_static_process layout; addresses | 3 << 32). TONE_NO_AUDIOPD=1 skips it.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

@@ -39,6 +39,9 @@ static inline void ipcc_send(unsigned client, unsigned signal)
  * device memory, so no cache maintenance is needed.
  *   0xa0000000 + 4K guard, rmtfs 2.5 MB, 4K guard   (rmtfs.c)
  *   0xa0400000 ..                                   free (WLAN rings / buffers, later)
+ *   0xa1800000 + 1.1 MB                             adspd: audio buffers, FastRPC/SCM argument pages (audio/adspd.c)
+ *   0xa2000000 + 8 MB (outside the pool, still free low RAM): adspd's ADSP audio-PD remote heap; hyp-assigned to
+ *   the LPASS / ADSP_HEAP VMs once adspd starts the audio PD - HLOS must not touch it until reboot
  */
 #define MIAMI_LOWPOOL_PA	0xa0000000ull
 #define MIAMI_LOWPOOL_SIZE	0x02000000ull

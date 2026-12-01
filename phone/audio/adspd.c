@@ -996,6 +996,141 @@ static void aw_stop(unsigned a)
 	aw_show(a, "stopped");
 }
 
+/* ---- FastRPC: start the ADSP's audio PD ("audiopd" static process), as Android's audioadsprpcd does ---- */
+
+/*
+ * Runs 2-4 (2026-12-01): the ADSP core answers, so does the LPASS HW vote, but AFE set-param / DEVICE_STOP, ASM and
+ * ADM never answer, though servreg calls msm/adsp/audio_pd UP. The firmware's adspua.jsn is a *user* audio PD, and
+ * the phone's DT has qcom,msm_fastrpc with qcom,fastrpc-adsp-audio-pdr, qcom,adsp-remoteheap-vmid = <22 37> and an
+ * 8 MB "adsp_region" pool (qcom,msm-adsprpc-mem, restrict-access): on Android `audioadsprpcd audiopd adsp` creates
+ * that PD over FastRPC and gives it the heap. This is Linux drivers/misc/fastrpc.c
+ * fastrpc_init_create_static_process() + the probe-time qcom_scm_assign_mem() of the remote heap.
+ */
+#define FRPC_CHANNEL	"fastrpcglink-apps-dsp"
+#define FRPC_SID	0xa3			/* DT adsprpc-smd compute cb10: iommus <&apps_smmu 0xa3 0x0> */
+#define FRPC_SID_BITS	(3ull << 32)		/* FastRPC/msm-audio-ion: SID & 0xf in address bits 32+ */
+#define FRPC_BUF_PA	(AUDIO_PA + 0x100000ull)	/* the invoke's argument buffer (one page) */
+#define SCM_BUF_PA	(AUDIO_PA + 0x110000ull)	/* hyp-assign argument lists */
+/*
+ * The remote heap: 8 MB, 4 MB aligned, below 4 GB, in the free low RAM (miami.h); after the assign only the ADSP
+ * can touch it, HLOS (XNU, /dev/pmem) must not - until the next reboot.
+ */
+#define AUDIO_HEAP_PA	0xa2000000ull
+#define AUDIO_HEAP_SIZE	0x00800000ull
+#define VMID_HLOS	3
+#define VMID_LPASS	22
+#define VMID_ADSP_HEAP	37
+
+static int frpc_ch = -1;
+static volatile int frpc_got;
+static volatile int32_t frpc_ret;
+static volatile uint64_t frpc_rctx;
+
+static void frpc_rx(const uint8_t *d, uint32_t n)
+{
+	printf("[%6llu] fastrpc: < %u bytes:", (unsigned long long)link_ms(), n);
+	for (uint32_t i = 0; i < n && i < 32; i++)
+		printf(" %02x", d[i]);
+	printf("\n");
+	if (n >= 12) {
+		uint64_t ctx;
+		int32_t r;
+		memcpy(&ctx, d, 8);
+		memcpy(&r, d + 8, 4);
+		frpc_rctx = ctx;
+		frpc_ret = r;
+		frpc_got++;
+	}
+}
+
+/* qcom_scm_assign_mem(): HLOS -> LPASS + ADSP_HEAP, RWX; SCM MP_ASSIGN (svc 0xc cmd 0x16), 7 args, 4..7 in memory */
+static int heap_assign(void)
+{
+	uint8_t b[256] = { 0 };
+	uint32_t src = VMID_HLOS;
+	uint64_t mem[2] = { AUDIO_HEAP_PA, AUDIO_HEAP_SIZE };
+	struct { uint32_t vmid, perm; uint64_t ctx; uint32_t ctx_size, unused; } dst[2] = {
+		{ VMID_LPASS, 7, 0, 0, 0 }, { VMID_ADSP_HEAP, 7, 0, 0, 0 } };
+	memcpy(b + 0, &src, 4);			/* source VM list at +0 */
+	memcpy(b + 64, mem, 16);		/* memory list at +64 */
+	memcpy(b + 128, dst, sizeof(dst));	/* destination VM list at +128 */
+	uint64_t ext[7] = { 4 /* src size */, SCM_BUF_PA + 128, sizeof(dst), 0, 0, 0, 0 };
+	memcpy(b + 192, ext, sizeof(ext) - 8);	/* args 3..6 (x5 points here) */
+	pm_wr(SCM_BUF_PA, b, sizeof(b));
+	uint64_t x[8] = { 0x42000000ull | (0x0cu << 8) | 0x16, 7 | (1u << 4) | (1u << 8) | (1u << 12),
+			  SCM_BUF_PA + 64, 16, SCM_BUF_PA + 0, SCM_BUF_PA + 192, 0, 0 };
+	pm_smc(x);
+	printf("fastrpc: remote heap %#llx + %#llx assigned to VMs %u + %u: x0 %#llx x1 %#llx -> %s\n",
+	       (unsigned long long)AUDIO_HEAP_PA, (unsigned long long)AUDIO_HEAP_SIZE, VMID_LPASS, VMID_ADSP_HEAP,
+	       (unsigned long long)x[0], (unsigned long long)x[1], x[0] == 0 && x[1] == 0 ? "ok" : "FAILED");
+	return x[0] == 0 && x[1] == 0 ? 0 : -1;
+}
+
+static int start_audiopd(void)
+{
+	frpc_ch = link_chan_open(FRPC_CHANNEL, frpc_rx, 5000);
+	if (frpc_ch < 0)
+		return -1;
+	/* zero the heap while HLOS still owns it, then give it away */
+	{
+		static const uint8_t z[65536];
+		for (uint64_t o = 0; o < AUDIO_HEAP_SIZE; o += sizeof(z))
+			pm_wr(AUDIO_HEAP_PA + o, z, sizeof(z));
+	}
+	if (heap_assign())
+		return -1;
+	if (smmu_identity(FRPC_SID, 0))
+		return -1;
+
+	/*
+	 * The argument buffer (fastrpc_get_args): 3 remote args { pv, len }, 3 invoke bufs { num, pgidx }, 3 phy pages
+	 * { addr, size }, fdlist (16 x u64), crclist (64 x u32), poll word; then each argument at a 128-byte boundary.
+	 * Addresses carry the SID bits; the DSP takes a buffer's offset within its page from pv.
+	 */
+	enum { NARG = 3, META = NARG * (16 + 8 + 16) + 16 * 8 + 64 * 4 + 4 };
+	static const char name[] = "audiopd";
+	struct { int32_t client_id; uint32_t namelen, pageslen; } inbuf = { 0, sizeof(name), 1 };
+	struct { uint64_t addr, size; } heap = { AUDIO_HEAP_PA, AUDIO_HEAP_SIZE };
+	const void *argp[NARG] = { &inbuf, name, &heap };
+	uint32_t argl[NARG] = { sizeof(inbuf), sizeof(name), sizeof(heap) };
+	uint8_t buf[4096] = { 0 };
+	uint32_t off = (META + 127) & ~127u;
+	for (int i = 0; i < NARG; i++) {
+		off = (off + 127) & ~127u;
+		uint64_t pv = FRPC_BUF_PA + off;		/* any address with the right page offset */
+		uint64_t ra[2] = { pv, argl[i] };
+		uint32_t ib[2] = { 1, (uint32_t)i };
+		uint64_t pg[2] = { ((FRPC_BUF_PA + off) & ~0xfffull) | FRPC_SID_BITS, 4096 };
+		memcpy(buf + 16 * i, ra, 16);
+		memcpy(buf + 16 * NARG + 8 * i, ib, 8);
+		memcpy(buf + 24 * NARG + 16 * i, pg, 16);
+		memcpy(buf + off, argp[i], argl[i]);
+		off += argl[i];
+	}
+	pm_wr(FRPC_BUF_PA, buf, sizeof(buf));
+
+	/* struct fastrpc_msg: client id 0 (kernel), tid, ctx = id << 4 | USER_PD, handle 1 (init), sc, addr, size */
+	struct { int32_t client_id, tid; uint64_t ctx; uint32_t handle, sc; uint64_t addr, size; } __attribute__((packed))
+		msg = { 0, 1, (1u << 4) | 1, 1, (8u << 24) | (3u << 16) /* FASTRPC_SCALARS(INIT_CREATE_STATIC, 3, 0) */,
+			FRPC_BUF_PA | FRPC_SID_BITS, 4096 };
+	frpc_got = 0;
+	printf("[%6llu] fastrpc: > create static process \"%s\" (heap %#llx + %#llx, args at %#llx, %u bytes)\n",
+	       (unsigned long long)link_ms(), name, (unsigned long long)AUDIO_HEAP_PA, (unsigned long long)AUDIO_HEAP_SIZE,
+	       (unsigned long long)FRPC_BUF_PA, off);
+	if (link_chan_send(frpc_ch, &msg, sizeof(msg)))
+		return -1;
+	uint64_t end = link_ms() + 10000;
+	while (link_ms() < end && !frpc_got)
+		service(20);
+	if (!frpc_got) {
+		printf("fastrpc: no answer in 10 s\n");
+		return -1;
+	}
+	printf("fastrpc: audiopd create -> ctx %#llx retval %d (%#x)%s\n", (unsigned long long)frpc_rctx, frpc_ret,
+	       (uint32_t)frpc_ret, frpc_ret ? "" : " - audio PD started");
+	return frpc_ret ? -1 : 0;
+}
+
 /* ---- the tone */
 
 static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
@@ -1020,6 +1155,13 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 	 */
 	(void)h_macro;
 	(void)v_macro;
+
+	/* 0a. the audio PD (run 5) */
+	if (!getenv("TONE_NO_AUDIOPD")) {
+		int r = start_audiopd();
+		printf("tone: audio PD %s\n", r ? "NOT started (see above)" : "started");
+		service(2000);
+	}
 
 	/*
 	 * 0. Run 3: AFE answers the HW vote but no set-param (V1 or V2), DEVICE_STOP or devote. Is the audio PD up?

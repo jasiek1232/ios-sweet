@@ -29,6 +29,9 @@ int link_send(const void *data, uint32_t len);
 /* a second GLINK channel opened from our side by name (audio: "apr_audio_svc"), its packets to rx */
 int link_aux_open(const char *name, void (*rx)(const uint8_t *d, uint32_t n), unsigned timeout_ms);
 int link_aux_send(const void *data, uint32_t len);
+/* more channels opened from our side by name: link_chan_open returns its number (link_aux_open's is 1), -1 if not open */
+int link_chan_open(const char *name, void (*rx)(const uint8_t *d, uint32_t n), unsigned timeout_ms);
+int link_chan_send(int ch, const void *data, uint32_t len);
 int qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
 	      const void *payload, uint32_t len);
 extern uint32_t qrtr_remote_node;	/* where NEW_SERVER goes (default the modem, node 0) */

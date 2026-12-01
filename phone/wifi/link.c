@@ -2,9 +2,10 @@
  * The IPCRTR channel over GLINK, and QRTR on it: enough of Linux
  * qcom_glink_native.c and net/qrtr to talk QMI to the modem. Polled. The modem
  * is QRTR node 0; we are node 1. Channel 0 is IPCRTR (opened when the remote
- * opens it, as before); channel 1 is optional, opened from our side by name with
- * link_aux_open() (the audio build: APR on "apr_audio_svc" to the ADSP), its
- * packets go to its own callback. GLINK_IPCC: see glink.c.
+ * opens it, as before); channels 1.. are optional, opened from our side by name with
+ * link_chan_open() / link_aux_open() (the audio build: APR on "apr_audio_svc" and
+ * FastRPC on "fastrpcglink-apps-dsp" to the ADSP), their packets go to their own
+ * callbacks. GLINK_IPCC: see glink.c.
  */
 #include <stdio.h>
 #include <string.h>
@@ -21,7 +22,7 @@
 #define INTENT_SIZE	4096
 #define FEAT_INTENT_REUSE 1
 #define MAX_RINTENTS	256
-#define NCHAN		2
+#define NCHAN		4
 
 /* lcid = ours (index + 1), rcid = the remote's id for the same channel */
 static struct chan {
@@ -312,12 +313,17 @@ int link_up(qrtr_cb_t cb, unsigned timeout_ms)
 	return 0;
 }
 
-/* The second channel, opened from our side (after link_up); 0 once both ends have opened it. */
-int link_aux_open(const char *name, void (*rx)(const uint8_t *d, uint32_t n), unsigned timeout_ms)
+/* Another channel, opened from our side (after link_up): its number (1..), once both ends have opened it; -1 if not. */
+int link_chan_open(const char *name, void (*rx)(const uint8_t *d, uint32_t n), unsigned timeout_ms)
 {
-	struct chan *c = &chans[1];
+	int ch = 1;
+	while (ch < NCHAN && chans[ch].name)
+		ch++;
+	if (ch >= NCHAN)
+		return -1;
+	struct chan *c = &chans[ch];
 	c->name = name;
-	c->lcid = 2;
+	c->lcid = (uint32_t)ch + 1;
 	c->rx = rx;
 	for (int i = 0; i < nropen; i++)
 		if (!strcmp(ropen[i].name, name)) {	/* the remote opened it already */
@@ -330,7 +336,13 @@ int link_aux_open(const char *name, void (*rx)(const uint8_t *d, uint32_t n), un
 		link_poll(10);
 	printf("glink: %s %s (ack %d, remote open %d, rcid %u)\n", name,
 	       c->open_acked && c->opened_by_remote ? "open" : "NOT open", c->open_acked, c->opened_by_remote, c->rcid);
-	return c->open_acked && c->opened_by_remote ? 0 : -1;
+	return c->open_acked && c->opened_by_remote ? ch : -1;
+}
+
+/* the first such channel (APR): 0 once open */
+int link_aux_open(const char *name, void (*rx)(const uint8_t *d, uint32_t n), unsigned timeout_ms)
+{
+	return link_chan_open(name, rx, timeout_ms) == 1 ? 0 : -1;
 }
 
 static int find_intent(struct chan *c, uint32_t len)
@@ -396,6 +408,11 @@ int link_send(const void *data, uint32_t len)
 int link_aux_send(const void *data, uint32_t len)
 {
 	return chans[1].name ? chan_send(&chans[1], data, len) : -1;
+}
+
+int link_chan_send(int ch, const void *data, uint32_t len)
+{
+	return ch >= 1 && ch < NCHAN && chans[ch].name ? chan_send(&chans[ch], data, len) : -1;
 }
 
 /* ---- QRTR ---- */
