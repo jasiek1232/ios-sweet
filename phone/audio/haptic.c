@@ -200,13 +200,32 @@ int haptic_init(int verbose)
 	return 0;
 }
 
-int haptic_on(void)
+/*
+ * Strength: CONT mode kicks the motor with drive level 1 (DRV1, for drv1_time half-periods), then holds it at drive
+ * level 2 (DRV2, for drv2_time: 0xff = until stopped). Both are scaled from the DT's values by level/255, with a
+ * floor (HAP_FLOOR of 127) below which the chip's f0 tracking loses the motor and nothing is felt anyway.
+ */
+#define HAP_FLOOR	12
+static unsigned scale(unsigned dt, unsigned level)
+{
+	unsigned v = dt * (level > 255 ? 255 : level) / 255;
+	return v < HAP_FLOOR ? HAP_FLOOR : v > 0x7f ? 0x7f : v;
+}
+
+int haptic_level(unsigned level)
+{
+	if (!ready)
+		return -1;
+	wr(R_CONTCFG6, (uint8_t)(0x80 | scale(DT_DRV1_LVL, level)));	/* f0 tracking + drive level 1 */
+	return wr(R_CONTCFG7, (uint8_t)scale(DT_DRV2_LVL, level));
+}
+
+int haptic_on(unsigned level)
 {
 	if (!ready)
 		return -1;
 	upd(R_PLAYCFG3, 0x03, 0x02);			/* CONT */
-	wr(R_CONTCFG6, 0x80 | DT_DRV1_LVL);		/* f0 tracking + drive level 1 */
-	wr(R_CONTCFG7, DT_DRV2_LVL);
+	haptic_level(level);
 	wr(R_CONTCFG9, 0xff);
 	return wr(R_PLAYCFG4, 0x01);			/* GO */
 }
@@ -219,15 +238,15 @@ int haptic_off(void)
 	return wait_standby();
 }
 
-int haptic_test(unsigned ms)
+int haptic_test(unsigned ms, unsigned level)
 {
 	if (haptic_init(1))
 		return 1;
 	if (!ms)
 		return 0;
 	uint8_t s = 0, st = 0, er = 0;
-	printf("haptic: vibrating for %u ms\n", ms);
-	haptic_on();
+	printf("haptic: vibrating for %u ms at strength %u/255\n", ms, level);
+	haptic_on(level);
 	usleep(5000);
 	rd(R_GLBRD5, &s);
 	printf("haptic: state %u (6 = CONT go)\n", s & 0x0f);

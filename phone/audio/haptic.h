@@ -3,8 +3,9 @@
 #define HAPTIC_H
 
 int haptic_init(int verbose);	/* reset, chip id, setup; 0 = an AW8622x that can play, -1 otherwise */
-int haptic_on(void);		/* start the motor (CONT mode: drives at the motor's own resonance) */
+int haptic_on(unsigned level);	/* start the motor (CONT mode: its own resonance); level 1..255 of the DT's strength */
+int haptic_level(unsigned level);	/* change the strength while it runs */
 int haptic_off(void);		/* stop it, back to standby */
-int haptic_test(unsigned ms);	/* adspd haptic [MS]: init with a report, then MS of vibration (0: none) */
+int haptic_test(unsigned ms, unsigned level);	/* adspd haptic [MS] [LEVEL]: init with a report, then MS of vibration */
 
 #endif

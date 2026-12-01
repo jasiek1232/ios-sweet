@@ -232,8 +232,13 @@
   haptics answers in CacheExtra (48 answers, build 20H392); after `sweet-gestalt.py haptics` + reboot iOS plays on
   the Actuator: adspd.log "haptic: iOS plays 256 frames, peak 138 ... 17695" (blocks of 256 frames arrive in bursts
   of 3-7 with the same ms stamp; a ramp up like a ringtone's vibration). Felt on the phone. Open: one strength only
-  (CONT drive level fixed at the DT's 0x7f) - could follow the peak via CONTCFG6 drive level 1; fresh images do not
+  (CONT drive level fixed at the DT's 0x7f) - fixed in step 5b below; fresh images do not
   get the MG haptics answers yet (sweet-gestalt.py works on a running phone only).
+- **Step 5b, strength (written 2026-12-01, not run yet):** serve scales the motor to the latest block's peak:
+  strength = peak * 255 / HAP_FULL (16384, env ADSPD_HAPTIC_FULL), haptic.c scales both CONT drive levels (DRV1 0x7f,
+  DRV2 0x36 from the DT) by strength/255 with a floor of 12; while running it rewrites them when the wanted strength
+  moves by more than 8 (follows a fade-in). `adspd haptic MS LEVEL` to feel levels by hand. Guess: below DRV2 ~12
+  the f0 tracking may lose the motor - the floor may need tuning.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
