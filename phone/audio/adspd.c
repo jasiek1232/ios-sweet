@@ -1022,25 +1022,130 @@ static void aw_stop(unsigned a)
 #define VMID_ADSP_HEAP	37
 
 static int frpc_ch = -1;
-static volatile int frpc_got;
-static volatile int32_t frpc_ret;
-static volatile uint64_t frpc_rctx;
+static int32_t frpc_pid;	/* the "process group" the audio PD belongs to (adspd's pid) */
+
+/*
+ * Invokes in flight, one per slot; the slot is in the context id (ctx = (slot + 1) << 4 | USER_PD) and comes back
+ * in the answer. Each slot has its own argument area: slots 0-2 16 KB each at FRPC_BUF_PA, slot 3 (the listener's
+ * adsp_listener_next2, which carries file data) 4 MB at FRPC_BIG_PA.
+ */
+#define FRPC_SLOTS	4
+#define FRPC_SL_LST	3
+#define FRPC_BIG_PA	(AUDIO_PA + 0x200000ull)	/* .. 0xa1e00000, below the remote heap */
+#define FRPC_BIG_SIZE	0x400000u
+static struct {
+	volatile int done;
+	volatile int32_t ret;
+	int n;
+	uint32_t off[16], len[16];
+} fs[FRPC_SLOTS];
+
+static uint64_t slot_pa(int s)
+{
+	return s == FRPC_SL_LST ? FRPC_BIG_PA : FRPC_BUF_PA + (uint64_t)s * 0x4000;
+}
+
+static uint32_t slot_size(int s)
+{
+	return s == FRPC_SL_LST ? FRPC_BIG_SIZE : 0x4000;
+}
 
 static void frpc_rx(const uint8_t *d, uint32_t n)
 {
-	printf("[%6llu] fastrpc: < %u bytes:", (unsigned long long)link_ms(), n);
-	for (uint32_t i = 0; i < n && i < 32; i++)
-		printf(" %02x", d[i]);
-	printf("\n");
-	if (n >= 12) {
-		uint64_t ctx;
-		int32_t r;
-		memcpy(&ctx, d, 8);
-		memcpy(&r, d + 8, 4);
-		frpc_rctx = ctx;
-		frpc_ret = r;
-		frpc_got++;
+	if (n < 12) {
+		printf("[%6llu] fastrpc: < %u bytes?\n", (unsigned long long)link_ms(), n);
+		return;
 	}
+	uint64_t ctx;
+	int32_t r;
+	memcpy(&ctx, d, 8);
+	memcpy(&r, d + 8, 4);
+	int s = (int)((ctx >> 4) & 0xf) - 1;
+	if (s < 0 || s >= FRPC_SLOTS) {
+		printf("[%6llu] fastrpc: < %u bytes, ctx %#llx retval %#x (no such invoke)\n", (unsigned long long)link_ms(),
+		       n, (unsigned long long)ctx, (uint32_t)r);
+		return;
+	}
+	if (s != FRPC_SL_LST || r)
+		printf("[%6llu] fastrpc: < answer slot %d: retval %d (%#x)\n", (unsigned long long)link_ms(), s, r,
+		       (uint32_t)r);
+	fs[s].ret = r;
+	fs[s].done = 1;
+}
+
+/*
+ * One invoke (Linux fastrpc_get_args + fastrpc_invoke_send): remote args { pv, len }, invoke bufs { num, pgidx },
+ * phy pages { addr, size }, fdlist (16 x u64), crclist (64 x u32), poll word; each buffer at a 128-byte boundary.
+ * Addresses carry the SID bits; the DSP takes a buffer's offset within its page from pv. Output buffers are read
+ * back with frpc_out() once fs[slot].done.
+ */
+static int frpc_send(int s, int32_t pid, uint32_t handle, uint32_t method, int nin, const void *const *in,
+		     const uint32_t *inl, int nout, const uint32_t *outl)
+{
+	static uint8_t buf[FRPC_BIG_SIZE];
+	int n = nin + nout;
+	uint64_t pa = slot_pa(s);
+	uint32_t meta = (uint32_t)n * (16 + 8 + 16) + 16 * 8 + 64 * 4 + 4, off = (meta + 127) & ~127u;
+	memset(buf, 0, off);
+	for (int i = 0; i < n; i++) {
+		uint32_t len = i < nin ? inl[i] : outl[i - nin];
+		off = (off + 127) & ~127u;
+		if (off + len > slot_size(s)) {
+			printf("fastrpc: invoke too big for slot %d (%u bytes)\n", s, off + len);
+			return -1;
+		}
+		uint64_t a = pa + off, first = a & ~0xfffull, last = (a + (len ? len : 1) - 1) & ~0xfffull;
+		uint64_t ra[2] = { a, len };
+		uint32_t ib[2] = { len ? 1u : 0u, (uint32_t)i };
+		uint64_t pg[2] = { first | FRPC_SID_BITS, last - first + 0x1000 };
+		memcpy(buf + 16 * i, ra, 16);
+		memcpy(buf + 16 * n + 8 * i, ib, 8);
+		memcpy(buf + 24 * n + 16 * i, pg, 16);
+		if (i < nin)
+			memcpy(buf + off, in[i], len);
+		else
+			memset(buf + off, 0, len);
+		fs[s].off[i] = off;
+		fs[s].len[i] = len;
+		off += len;
+	}
+	fs[s].n = n;
+	pm_wr(pa, buf, (off + 3) & ~3u);
+	struct { int32_t client_id, tid; uint64_t ctx; uint32_t handle, sc; uint64_t addr, size; } __attribute__((packed))
+		msg = { pid, pid ? pid : 1, ((uint64_t)(s + 1) << 4) | 1 /* USER_PD */, handle,
+			(method << 24) | ((uint32_t)nin << 16) | ((uint32_t)nout << 8), pa | FRPC_SID_BITS,
+			(off + 0xfff) & ~0xfffu };
+	fs[s].done = 0;
+	return link_chan_send(frpc_ch, &msg, sizeof(msg));
+}
+
+static void frpc_out(int s, int i, void *dst, uint32_t len)
+{
+	static uint8_t t[FRPC_BIG_SIZE];
+	uint32_t n = len < fs[s].len[i] ? len : fs[s].len[i];
+	pm_rd(slot_pa(s) + fs[s].off[i], t, (n + 3) & ~3u);
+	memcpy(dst, t, n);
+}
+
+static int frpc_wait(int s, unsigned ms)
+{
+	uint64_t end = link_ms() + ms;
+	while (link_ms() < end && !fs[s].done)
+		service(10);
+	if (!fs[s].done) {
+		printf("fastrpc: slot %d: no answer in %u ms\n", s, ms);
+		return -1;
+	}
+	return fs[s].ret;
+}
+
+/* synchronous invoke in slot 1 */
+static int frpc_call(uint32_t handle, uint32_t method, int nin, const void *const *in, const uint32_t *inl, int nout,
+		     const uint32_t *outl)
+{
+	if (frpc_send(1, frpc_pid, handle, method, nin, in, inl, nout, outl))
+		return -1;
+	return frpc_wait(1, 5000);
 }
 
 /* qcom_scm_assign_mem(): HLOS -> LPASS + ADSP_HEAP, RWX; SCM MP_ASSIGN (svc 0xc cmd 0x16), 7 args, 4..7 in memory */
@@ -1068,7 +1173,299 @@ static int heap_assign(void)
 
 #define AEE_EBADPID	0x80000450	/* quic/fastrpc AEEStdErr.h: DSP_AEE_EOFFSET + 0x50, "Bad PID from HLOS" */
 
-static int create_static(int32_t pgid, int32_t msg_pid);
+/* INIT_CREATE_STATIC "audiopd" (handle 1, method 8): inbuf { pgid, namelen, pageslen }, name, the heap page */
+static int create_static(int32_t pgid, int32_t msg_pid)
+{
+	static const char name[] = "audiopd";
+	struct { int32_t client_id; uint32_t namelen, pageslen; } inbuf = { pgid, sizeof(name), 1 };
+	struct { uint64_t addr, size; } heap = { AUDIO_HEAP_PA, AUDIO_HEAP_SIZE };
+	const void *in[3] = { &inbuf, name, &heap };
+	uint32_t inl[3] = { sizeof(inbuf), sizeof(name), sizeof(heap) };
+	printf("[%6llu] fastrpc: > create static process \"%s\" (pgid %d, message pid %d, heap %#llx + %#llx)\n",
+	       (unsigned long long)link_ms(), name, pgid, msg_pid, (unsigned long long)AUDIO_HEAP_PA,
+	       (unsigned long long)AUDIO_HEAP_SIZE);
+	if (frpc_send(0, msg_pid, 1, 8, 3, in, inl, 0, NULL))
+		return -1;
+	int r = frpc_wait(0, 10000);
+	printf("fastrpc: audiopd create -> retval %d (%#x)%s\n", r, (uint32_t)r, r == 0 ? " - audio PD started" :
+	       (uint32_t)r == AEE_EBADPID ? " AEE_EBADPID" : "");
+	return r;
+}
+
+/* ---- the listener: the audio PD's calls back to us (Android: audioadsprpcd = adsp_default_listener) ---- */
+
+/*
+ * The protocol as linux-msm/hexagonrpc (hexagonrpcd) implements it: open "adsp_default_listener" through remotectl
+ * (static handle 0, method 0), call its register (method 0), then adsp_listener (static handle 3): init2 (method 3),
+ * then next2 (method 4) in a loop. next2 { in rctx, result, encoded outbufs of the last call; out rctx, handle, sc,
+ * encoded inbufs of the next call }. Encoded buffers: u32 length, padding to 8, data, for each. The calls are
+ * apps_remotectl (handle 0: open/close by name), and what it opened: apps_std (1, file I/O from ADSP_LIBRARY_PATH /
+ * ADSP_AVS_CFG_PATH) and apps_mem (2, logged, refused). Files come from LST_DIRS on the phone.
+ */
+#define AEE_HLOS_EFAILED	1	/* HLOS-side AEE codes (AEE_EOFFSET 0) */
+#define AEE_HLOS_EBADPARM	14
+#define AEE_HLOS_EUNSUPPORTED	20
+#define AEE_HLOS_ENOSUCHFILE	0x45
+static const char *const LST_DIRS[] = { "/var/local/fw/dsp/adsp", "/var/local/fw/dsp", "/var/local/fw/adsp",
+					"/var/local/fw/acdb", NULL };
+static int lst_on, lst_busy, lst_calls;
+static FILE *lst_fd[64];
+static unsigned lst_reads[64];
+
+struct iob { uint32_t s; uint8_t *p; };
+
+static FILE *lst_open(const char *name, char *found, size_t fsz)
+{
+	const char *base = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
+	if (name[0] == '/') {
+		FILE *f = fopen(name, "rb");
+		if (f) {
+			snprintf(found, fsz, "%s", name);
+			return f;
+		}
+	}
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; LST_DIRS[i]; i++) {
+			snprintf(found, fsz, "%s/%s", LST_DIRS[i], k ? base : name);
+			FILE *f = fopen(found, "rb");
+			if (f)
+				return f;
+		}
+	found[0] = 0;
+	return NULL;
+}
+
+static const char *bufstr(const struct iob *b)
+{
+	static char t[4][300];
+	static int k;
+	char *o = t[k++ & 3];
+	uint32_t n = b->s < 299 ? b->s : 299;
+	memcpy(o, b->p, n);
+	o[n] = 0;
+	return o;
+}
+
+/* one call from the DSP: inbufs in[0..nin), outbufs out[0..nout) allocated here; returns the result code */
+static uint32_t lst_handle(uint32_t handle, uint32_t sc, int nin, struct iob *in, int nout, struct iob *out)
+{
+	uint32_t method = (sc >> 24) & 0x1f;
+	const uint32_t *p0 = nin > 0 && in[0].s >= 4 ? (const uint32_t *)in[0].p : NULL;
+	if (method == 31 && p0) {		/* extended method id first in the primary input */
+		method = p0[0];
+		p0++;
+	}
+#define OUT(i, sz) do { if ((i) < nout) { out[i].s = (sz); out[i].p = calloc(1, (sz) ? (sz) : 1); } } while (0)
+	lst_calls++;
+	if (handle == 0 && method == 0 && p0 && nin >= 2) {		/* remotectl open(name) */
+		const char *name = bufstr(&in[1]);
+		uint32_t h = !strcmp(name, "apps_std") ? 1 : !strcmp(name, "apps_mem") ? 2 : 0;
+		OUT(0, 8);
+		OUT(1, p0[1]);
+		printf("listener: open \"%s\" -> %s\n", name, h ? "ok" : "not provided");
+		if (nout > 0) {
+			uint32_t r[2] = { h, h ? 0 : (uint32_t)-5 };
+			memcpy(out[0].p, r, 8);
+		}
+		return h ? 0 : (uint32_t)-5;
+	}
+	if (handle == 0 && method == 1) {				/* remotectl close */
+		OUT(0, 4);
+		OUT(1, p0 && nin >= 1 && in[0].s >= 8 ? p0[1] : 0);
+		printf("listener: close handle %u\n", p0 ? p0[0] : 0);
+		return 0;
+	}
+	if (handle == 1 && method == 19 && nin >= 5) {			/* apps_std fopen_with_env(env, delim, name, mode) */
+		const char *env = bufstr(&in[1]), *name = bufstr(&in[3]), *mode = bufstr(&in[4]);
+		char found[256];
+		OUT(0, 4);
+		if (mode[0] == 'w' || mode[0] == 'a') {
+			printf("listener: fopen $%s/%s \"%s\": write refused\n", env, name, mode);
+			return AEE_HLOS_EUNSUPPORTED;
+		}
+		FILE *f = lst_open(name, found, sizeof(found));
+		int fd = 0;
+		for (int i = 1; f && i < 64; i++)
+			if (!lst_fd[i]) {
+				lst_fd[i] = f;
+				lst_reads[i] = 0;
+				fd = i;
+				break;
+			}
+		printf("listener: fopen $%s / \"%s\" (%s) -> %s%s\n", env, name, mode, f ? found : "NOT FOUND",
+		       f ? "" : " (in none of /var/local/fw/{dsp/adsp,dsp,adsp,acdb})");
+		if (!fd) {
+			if (f)
+				fclose(f);
+			return AEE_HLOS_ENOSUCHFILE;
+		}
+		memcpy(out[0].p, &fd, 4);
+		return 0;
+	}
+	if (handle == 1 && method == 4 && p0 && in[0].s >= 8) {	/* fread(fd, size) -> { written, eof }, data */
+		uint32_t fd = p0[0], want = p0[1];
+		OUT(0, 8);
+		OUT(1, want);
+		if (fd >= 64 || !lst_fd[fd])
+			return AEE_HLOS_EBADPARM;
+		size_t got = want ? fread(out[1].p, 1, want, lst_fd[fd]) : 0;
+		uint32_t r[2] = { (uint32_t)got, feof(lst_fd[fd]) ? 1u : 0u };
+		memcpy(out[0].p, r, 8);
+		if (lst_reads[fd]++ < 2)
+			printf("listener: fread fd %u, %u bytes -> %u%s\n", fd, want, r[0], r[1] ? " (eof)" : "");
+		return 0;
+	}
+	if (handle == 1 && method == 9 && p0 && in[0].s >= 12) {	/* fseek(fd, offset, whence) */
+		uint32_t fd = p0[0];
+		int32_t offs = (int32_t)p0[1];
+		if (fd >= 64 || !lst_fd[fd])
+			return AEE_HLOS_EBADPARM;
+		int wh = p0[2] == 1 ? SEEK_CUR : p0[2] == 2 ? SEEK_END : SEEK_SET;
+		return fseek(lst_fd[fd], offs, wh) ? AEE_HLOS_EFAILED : 0;
+	}
+	if (handle == 1 && method == 3 && p0) {			/* fclose(fd) */
+		uint32_t fd = p0[0];
+		if (fd < 64 && lst_fd[fd]) {
+			fclose(lst_fd[fd]);
+			lst_fd[fd] = NULL;
+		}
+		return 0;
+	}
+	if (handle == 1 && method == 2)					/* fflush */
+		return 0;
+	if (handle == 1 && method == 31 && nin >= 2) {			/* stat(path) */
+		char found[256];
+		const char *name = bufstr(&in[1]);
+		OUT(0, 96);
+		FILE *f = lst_open(name, found, sizeof(found));
+		printf("listener: stat \"%s\" -> %s\n", name, f ? found : "NOT FOUND");
+		if (!f)
+			return AEE_HLOS_ENOSUCHFILE;
+		fseek(f, 0, SEEK_END);
+		uint64_t sz = (uint64_t)ftell(f);
+		fclose(f);
+		uint32_t mode = 0100644, nlink = 1;
+		memcpy(out[0].p + 28, &mode, 4);
+		memcpy(out[0].p + 32, &nlink, 4);
+		memcpy(out[0].p + 40, &sz, 8);
+		return 0;
+	}
+	/* anything else: show it and refuse */
+	printf("listener: UNHANDLED call handle %u method %u (sc %#x, %d in, %d out):", handle, method, sc, nin, nout);
+	for (int i = 0; i < nin; i++) {
+		printf(" [%u:", in[i].s);
+		for (uint32_t j = 0; j < in[i].s && j < 24; j++)
+			printf("%02x", in[i].p[j]);
+		printf("]");
+	}
+	printf(" \"%s\"\n", nin > 1 ? bufstr(&in[1]) : "");
+	return AEE_HLOS_EUNSUPPORTED;
+#undef OUT
+}
+
+static uint8_t lst_enc[FRPC_BIG_SIZE];
+static uint32_t lst_enclen, lst_rctx, lst_result = 0xffffffff;
+
+static int lst_post(void)
+{
+	uint32_t prim[4] = { lst_rctx, lst_result, lst_enclen, 1024 };
+	const void *in[2] = { prim, lst_enc };
+	uint32_t inl[2] = { sizeof(prim), lst_enclen }, outl[2] = { 16, 1024 };
+	return frpc_send(FRPC_SL_LST, frpc_pid, 3, 4, 2, in, inl, 2, outl);
+}
+
+/* called from the GLINK poll loop: a next2 came back -> serve that call, post the next next2 */
+static void listener_pump(void)
+{
+	if (!lst_on || lst_busy || !fs[FRPC_SL_LST].done)
+		return;
+	lst_busy = 1;
+	if (fs[FRPC_SL_LST].ret) {
+		printf("listener: next2 failed (%#x) - listener stops\n", (uint32_t)fs[FRPC_SL_LST].ret);
+		lst_on = 0;
+		lst_busy = 0;
+		return;
+	}
+	uint32_t o[4];
+	static uint8_t enc[1024];
+	frpc_out(FRPC_SL_LST, 2, o, 16);
+	frpc_out(FRPC_SL_LST, 3, enc, sizeof(enc));
+	uint32_t rctx = o[0], handle = o[1], sc = o[2], inlen = o[3] < sizeof(enc) ? o[3] : sizeof(enc);
+	int nin = (sc >> 16) & 0xff, nout = (sc >> 8) & 0xff;
+	struct iob in[16] = { { 0, NULL } }, out[16] = { { 0, NULL } };
+	uint32_t pos = 0;
+	for (int i = 0; i < nin && i < 16; i++) {		/* decode: u32 len, align 8, data */
+		uint32_t l = 0;
+		if (pos + 4 <= inlen)
+			memcpy(&l, enc + pos, 4);
+		pos += 4;
+		if (l && (pos & 7))
+			pos = (pos + 7) & ~7u;
+		in[i].s = pos + l <= inlen ? l : 0;
+		in[i].p = enc + pos;
+		pos += l;
+	}
+	uint32_t result = lst_handle(handle, sc, nin, in, nout, out);
+	uint32_t e = 0;						/* encode the outbufs the same way */
+	for (int i = 0; i < nout && i < 16; i++) {
+		memcpy(lst_enc + e, &out[i].s, 4);
+		e += 4;
+		if (out[i].s && (e & 7))
+			e = (e + 7) & ~7u;
+		if (out[i].s && out[i].p && e + out[i].s < sizeof(lst_enc) - 64)
+			memcpy(lst_enc + e, out[i].p, out[i].s);
+		e += out[i].s;
+		free(out[i].p);
+	}
+	lst_rctx = rctx;
+	lst_result = result;
+	lst_enclen = e;
+	if (lst_post()) {
+		printf("listener: could not post next2\n");
+		lst_on = 0;
+	}
+	lst_busy = 0;
+}
+
+static void link_idle_pump(void)
+{
+	listener_pump();
+}
+
+static int start_listener(void)
+{
+	static const char name[] = "adsp_default_listener";
+	uint32_t prim[2] = { sizeof(name), 256 }, outl[2] = { 8, 256 };
+	const void *in[2] = { prim, name };
+	uint32_t inl[2] = { sizeof(prim), sizeof(name) };
+	int r = frpc_call(0, 0, 2, in, inl, 2, outl);		/* remotectl open */
+	uint32_t o[2] = { 0, 0 };
+	char err[257] = { 0 };
+	if (r == 0) {
+		frpc_out(1, 2, o, 8);
+		frpc_out(1, 3, err, 256);
+	}
+	printf("listener: remotectl open \"%s\" -> %d, handle %#x, error %d \"%s\"\n", name, r, o[0], (int32_t)o[1], err);
+	if (r || o[1])
+		return -1;
+	r = frpc_call(o[0], 0, 0, NULL, NULL, 0, NULL);		/* adsp_default_listener_register */
+	printf("listener: register -> %d\n", r);
+	if (r)
+		return -1;
+	r = frpc_call(3, 3, 0, NULL, NULL, 0, NULL);		/* adsp_listener_init2 */
+	printf("listener: init2 -> %d\n", r);
+	if (r)
+		return -1;
+	lst_enclen = 0;
+	lst_rctx = 0;
+	lst_result = 0xffffffff;
+	if (lst_post())
+		return -1;
+	lst_on = 1;
+	link_idle = link_idle_pump;
+	printf("listener: running\n");
+	return 0;
+}
 
 static int start_audiopd(void)
 {
@@ -1086,68 +1483,20 @@ static int start_audiopd(void)
 	if (smmu_identity(FRPC_SID, 0))
 		return -1;
 	/*
-	 * Run 5: client id 0 in both places -> 0x80000450 AEE_EBADPID. Downstream adsprpc sends inbuf.pgid = the
-	 * daemon's tgid with a zero message pid (KERNEL_MSG_WITH_ZERO_PID); upstream a non-zero client id. Try that,
-	 * then the pid in the message too.
+	 * Run 5: client id 0 in both places -> AEE_EBADPID. Run 6: inbuf.pgid = adspd's pid, message pid 0 -> 0, the
+	 * audio PD started - but AFE/ASM/ADM still silent. Run 7: then the listener (audioadsprpcd's other half).
 	 */
-	int32_t pid = (int32_t)getpid();
-	int r = create_static(pid, 0);
+	frpc_pid = (int32_t)getpid();
+	int r = create_static(frpc_pid, 0);
 	if (r == (int)AEE_EBADPID)
-		r = create_static(pid, pid);
-	return r ? -1 : 0;
-}
-
-static int create_static(int32_t pgid, int32_t msg_pid)
-{
-
-	/*
-	 * The argument buffer (fastrpc_get_args): 3 remote args { pv, len }, 3 invoke bufs { num, pgidx }, 3 phy pages
-	 * { addr, size }, fdlist (16 x u64), crclist (64 x u32), poll word; then each argument at a 128-byte boundary.
-	 * Addresses carry the SID bits; the DSP takes a buffer's offset within its page from pv.
-	 */
-	enum { NARG = 3, META = NARG * (16 + 8 + 16) + 16 * 8 + 64 * 4 + 4 };
-	static const char name[] = "audiopd";
-	struct { int32_t client_id; uint32_t namelen, pageslen; } inbuf = { pgid, sizeof(name), 1 };
-	struct { uint64_t addr, size; } heap = { AUDIO_HEAP_PA, AUDIO_HEAP_SIZE };
-	const void *argp[NARG] = { &inbuf, name, &heap };
-	uint32_t argl[NARG] = { sizeof(inbuf), sizeof(name), sizeof(heap) };
-	uint8_t buf[4096] = { 0 };
-	uint32_t off = (META + 127) & ~127u;
-	for (int i = 0; i < NARG; i++) {
-		off = (off + 127) & ~127u;
-		uint64_t pv = FRPC_BUF_PA + off;		/* any address with the right page offset */
-		uint64_t ra[2] = { pv, argl[i] };
-		uint32_t ib[2] = { 1, (uint32_t)i };
-		uint64_t pg[2] = { ((FRPC_BUF_PA + off) & ~0xfffull) | FRPC_SID_BITS, 4096 };
-		memcpy(buf + 16 * i, ra, 16);
-		memcpy(buf + 16 * NARG + 8 * i, ib, 8);
-		memcpy(buf + 24 * NARG + 16 * i, pg, 16);
-		memcpy(buf + off, argp[i], argl[i]);
-		off += argl[i];
-	}
-	pm_wr(FRPC_BUF_PA, buf, sizeof(buf));
-
-	/* struct fastrpc_msg: client id 0 (kernel), tid, ctx = id << 4 | USER_PD, handle 1 (init), sc, addr, size */
-	struct { int32_t client_id, tid; uint64_t ctx; uint32_t handle, sc; uint64_t addr, size; } __attribute__((packed))
-		msg = { msg_pid, msg_pid ? msg_pid : 1, (1u << 4) | 1, 1, (8u << 24) | (3u << 16) /* FASTRPC_SCALARS(INIT_CREATE_STATIC, 3, 0) */,
-			FRPC_BUF_PA | FRPC_SID_BITS, 4096 };
-	frpc_got = 0;
-	printf("[%6llu] fastrpc: > create static process \"%s\" (pgid %d, message pid %d, heap %#llx + %#llx, args at "
-	       "%#llx, %u bytes)\n", (unsigned long long)link_ms(), name, pgid, msg_pid, (unsigned long long)AUDIO_HEAP_PA, (unsigned long long)AUDIO_HEAP_SIZE,
-	       (unsigned long long)FRPC_BUF_PA, off);
-	if (link_chan_send(frpc_ch, &msg, sizeof(msg)))
+		r = create_static(frpc_pid, frpc_pid);
+	if (r)
 		return -1;
-	uint64_t end = link_ms() + 10000;
-	while (link_ms() < end && !frpc_got)
-		service(20);
-	if (!frpc_got) {
-		printf("fastrpc: no answer in 10 s\n");
-		return -1;
-	}
-	printf("fastrpc: audiopd create -> ctx %#llx retval %d (%#x)%s\n", (unsigned long long)frpc_rctx, frpc_ret,
-	       (uint32_t)frpc_ret, frpc_ret == 0 ? " - audio PD started" : (uint32_t)frpc_ret == AEE_EBADPID ?
-	       " AEE_EBADPID" : "");
-	return frpc_ret;
+	if (getenv("TONE_NO_LISTENER"))
+		return 0;
+	if (start_listener())
+		printf("listener: NOT started\n");
+	return 0;
 }
 
 /* ---- the tone */
@@ -1179,7 +1528,8 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 	if (!getenv("TONE_NO_AUDIOPD")) {
 		int r = start_audiopd();
 		printf("tone: audio PD %s\n", r ? "NOT started (see above)" : "started");
-		service(2000);
+		service(5000);		/* its calls to the listener, if any, show here */
+		printf("tone: listener served %d calls so far\n", lst_calls);
 	}
 
 	/*

@@ -117,6 +117,14 @@
   (ctx 0x11, retval **0x80000450 = AEE_EBADPID** "Bad PID from HLOS", then 0, 0, 2 = invoke_rsp v2: flags,
   early-wake, version 2). The rest as run 4 (no AFE/ASM/ADM answers). No crash, no reset. Run 6: inbuf pgid =
   adspd's pid (downstream: the daemon's tgid, message pid 0); on AEE_EBADPID again, the pid in the message too.
+- **Step 3b run 6 (`tone6.txt`): INIT_CREATE_STATIC "audiopd" -> retval 0 (audio PD started)** with inbuf pgid =
+  adspd's pid (257), message pid 0, heap assigned as in run 5. But AFE/ASM/ADM still never answer (same probes).
+  Guess: the audio PD waits on its HLOS listener (audioadsprpcd's other half: adsp_default_listener + apps_std file
+  service). Run 7: generic FastRPC invoke (4 slots, ctx = (slot+1) << 4 | 1, slot 3 = 4 MB at 0xa1a00000 for the
+  listener), then as linux-msm/hexagonrpc's hexagonrpcd does: remotectl open "adsp_default_listener" -> register ->
+  adsp_listener init2 -> next2 loop (driven from link_idle); serves apps_remotectl open/close, apps_std
+  fopen_with_env/fread/fseek/fclose/fflush/stat from /var/local/fw/{dsp/adsp,dsp,adsp,acdb}, logs and refuses the
+  rest (apps_mem too). Needs the dsp partition's files on the phone in /var/local/fw/dsp.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
