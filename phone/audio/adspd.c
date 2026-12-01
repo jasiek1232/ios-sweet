@@ -582,6 +582,8 @@ static int amp_probe(void)
 #define AFE_PORT_CMD_DEVICE_START	0x000100E5u
 #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6u
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EFu
+#define AFE_PORT_CMD_SET_PARAM_V3	0x000100FAu	/* downstream apr_audio-v2.h: param header v3 (instance id) */
+#define AFE_SVC_CMD_SET_PARAM_V2	0x000100FCu
 #define AFE_SVC_CMD_SET_PARAM		0x000100F3u
 #define AFE_CMD_HW_VOTE			0x000100F4u
 #define AFE_CMD_RSP_HW_VOTE		0x000100F5u
@@ -624,6 +626,7 @@ static int amp_probe(void)
  */
 #define AUDIO_PA	(MIAMI_LOWPOOL_PA + 0x01800000ull)
 #define AUDIO_MAP_SIZE	0x00020000u
+#define SID_BITS	0x1u		/* upper address word: SID 0xa1 & mask 0xf (see smmu_identity call) */
 
 /* LPASS LPI TLMM (DT lpi_pinctrl, like Linux sm6115-lpass-lpi): one 4K page per pin, CFG at +0 */
 #define LPI_TLMM_PA	0x0a7c0000ull
@@ -685,30 +688,73 @@ static void afe_devote(uint32_t block, uint32_t handle)
 	apr_cmd(APR_SVC_AFE, 0, block, AFE_CMD_HW_DEVOTE, v, sizeof(v), 0);
 }
 
-/* AFE_SVC_CMD_SET_PARAM (q6afe_set_param): service-wide parameter, data in band */
-static int afe_svc_param(uint32_t module, uint32_t param, const void *data, uint16_t size)
+/*
+ * Two generations of AFE set-param: upstream Linux uses AFE_SVC_CMD_SET_PARAM / AFE_PORT_CMD_SET_PARAM_V2 with a
+ * 12-byte param header; downstream (this phone's Android) uses AFE_SVC_CMD_SET_PARAM_V2 / AFE_PORT_CMD_SET_PARAM_V3
+ * with the 16-byte v3 header { module, instance u16, reserved u16, param, size u32 } once the ADSP core is v2+
+ * (core here: v0x40002). Run 2: the old SVC form got no answer. afe_new: 0 = old first, 1 = new only.
+ */
+static int afe_new;
+
+static uint32_t param_hdr(uint8_t *b, int v3, uint32_t module, uint32_t param, const void *data, uint16_t size)
 {
-	uint8_t b[64];
-	uint32_t hdr[4] = { 12u + size, 0, 0, 0 };	/* payload size (param header + data), address lsw/msw, handle */
-	uint32_t ph[3] = { module, param, size };	/* module, param, size u16 + reserved u16 */
-	memcpy(b, hdr, 16);
-	memcpy(b + 16, ph, 12);
-	memcpy(b + 28, data, size);
-	return apr_cmd(APR_SVC_AFE, 0, 1024, AFE_SVC_CMD_SET_PARAM, b, 28u + size, 0);
+	if (v3) {
+		uint32_t h[4] = { module, 0 /* instance 0 */, param, size };
+		memcpy(b, h, 16);
+		memcpy(b + 16, data, size);
+		return 16u + size;
+	}
+	uint32_t h[3] = { module, param, size };	/* size u16 + reserved u16 */
+	memcpy(b, h, 12);
+	memcpy(b + 12, data, size);
+	return 12u + size;
 }
 
-/* AFE_PORT_CMD_SET_PARAM_V2 (q6afe_port_set_param_v2) */
+static int afe_svc_param(uint32_t module, uint32_t param, const void *data, uint16_t size)
+{
+	for (int v3 = afe_new; v3 <= 1; v3++) {
+		uint8_t b[96];
+		uint32_t n = param_hdr(b + 16, v3, module, param, data, size);
+		uint32_t hdr[4] = { n, 0, 0, 0 };	/* payload size, address lsw/msw, handle: in band */
+		memcpy(b, hdr, 16);
+		int r = apr_cmd(APR_SVC_AFE, 0, 1024, v3 ? AFE_SVC_CMD_SET_PARAM_V2 : AFE_SVC_CMD_SET_PARAM, b, 16 + n, 0);
+		printf("tone: AFE svc set-param %s (module %#x param %#x): %s\n", v3 ? "V2 (v3 header)" : "V1", module, param,
+		       r < 0 ? "no answer" : r ? "error" : "ok");
+		if (r == 0) {
+			afe_new = v3;
+			return 0;
+		}
+	}
+	return -1;
+}
+
 static int afe_port_param(uint16_t port, uint32_t module, uint32_t param, const void *data, uint16_t size)
 {
-	uint8_t b[64];
-	uint16_t ps[2] = { port, (uint16_t)(12u + size) };
-	uint32_t addr[3] = { 0, 0, 0 };
-	uint32_t ph[3] = { module, param, size };
-	memcpy(b, ps, 4);
-	memcpy(b + 4, addr, 12);
-	memcpy(b + 16, ph, 12);
-	memcpy(b + 28, data, size);
-	return apr_cmd(APR_SVC_AFE, 0, port, AFE_PORT_CMD_SET_PARAM_V2, b, 28u + size, 0);
+	for (int v3 = afe_new; v3 <= 1; v3++) {
+		uint8_t b[96];
+		uint32_t n;
+		int r;
+		if (v3) {
+			n = param_hdr(b + 20, 1, module, param, data, size);
+			uint32_t h[5] = { port, 0, 0, 0, n };	/* port u16 + reserved u16, lsw, msw, handle, payload size */
+			memcpy(b, h, 20);
+			r = apr_cmd(APR_SVC_AFE, 0, port, AFE_PORT_CMD_SET_PARAM_V3, b, 20 + n, 0);
+		} else {
+			n = param_hdr(b + 16, 0, module, param, data, size);
+			uint16_t ps[2] = { port, (uint16_t)n };
+			uint32_t addr[3] = { 0, 0, 0 };
+			memcpy(b, ps, 4);
+			memcpy(b + 4, addr, 12);
+			r = apr_cmd(APR_SVC_AFE, 0, port, AFE_PORT_CMD_SET_PARAM_V2, b, 16 + n, 0);
+		}
+		printf("tone: AFE port %#x set-param %s (module %#x param %#x): %s\n", port, v3 ? "V3" : "V2", module, param,
+		       r < 0 ? "no answer" : r ? "error" : "ok");
+		if (r == 0) {
+			afe_new = v3;
+			return 0;
+		}
+	}
+	return -1;
 }
 
 static int mi2s_clock(uint32_t hz)
@@ -887,28 +933,26 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 		return 1;
 
 	/*
-	 * 0. Does AFE answer at all? (run 1: the HW vote got no answer.) DEVICE_STOP of a port that never started is
-	 * harmless; any result, even an error, means the AFE service is there and listening.
+	 * 1. LPASS core HW vote. This phone's DT only uses "lpass_audio_hw_vote" (audio-ref-clk src 0xb = the DCODEC
+	 * block, 4) for the LPI pins, bolero and the sound card; run 2: block 4 answered at once (handle 0x17), block 3
+	 * (HW macro) never did, nor did DEVICE_STOP / the V1 clock set. Block 4 is asked first now, and again every few
+	 * seconds if it is silent, to see whether AFE only starts answering some time after boot.
 	 */
-	{
-		uint16_t stop[2] = { AFE_PORT_SEC_MI2S_RX, 0 };
-		apr_timeout_ms = 5000;
-		int r = apr_cmd(APR_SVC_AFE, 0, AFE_PORT_SEC_MI2S_RX, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0);
+	(void)h_macro;
+	(void)v_macro;
+	for (int i = 0; i < 6 && !v_dcodec; i++) {
+		apr_timeout_ms = 2500;
+		if (afe_vote(AFE_HW_DCODEC_BLOCK, &h_dcodec) == 0)
+			v_dcodec = 1;
 		apr_timeout_ms = 2000;
-		printf("tone: AFE ping (stop port %#x): %s\n", AFE_PORT_SEC_MI2S_RX,
-		       r < 0 ? "NO ANSWER - the AFE service does not respond" : "AFE answers");
 	}
-
-	/* 1. LPASS core HW votes: the LPI pins and LPAIF need them (Linux lpass-lpi "core"/"audio" clocks) */
-	if (afe_vote(AFE_HW_MACRO_BLOCK, &h_macro) == 0)
-		v_macro = 1;
-	if (afe_vote(AFE_HW_DCODEC_BLOCK, &h_dcodec) == 0)
-		v_dcodec = 1;
+	if (!v_dcodec)
+		goto out;
 
 	/* 2. LPI pins: gpio10 SCK, gpio11 WS (function 1), gpio12 SD0, gpio13 SD1 (function 2) */
 	static const struct { unsigned pin, func; } pins[] = { { 10, 1 }, { 11, 1 }, { 12, 2 }, { 13, 2 } };
 	const char *el = getenv("TONE_LPI");
-	int do_lpi = (v_macro && v_dcodec) || (el && atoi(el) == 1);
+	int do_lpi = v_dcodec || (el && atoi(el) == 1);
 	if (!do_lpi)
 		printf("tone: LPI pins NOT touched (no HW vote: their registers may be unclocked; TONE_LPI=1 forces)\n");
 	for (unsigned i = 0; do_lpi && i < 4; i++) {
@@ -952,7 +996,12 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 	}
 
 	/* 6. buffers: NBUF copies of one 50 ms chunk (22 whole periods, so they loop seamlessly), 16-bit stereo */
-	if (smmu_identity(0xa1, 0xf))
+	/*
+	 * DT qcom,msm-audio-ion: iommus <&apps_smmu 0xa1 0x0>, qcom,smmu-sid-mask = 0xf. Downstream msm_audio_ion puts
+	 * (0xa1 & 0xf) << 32 into every buffer address it gives the ADSP, and the ADSP turns those upper bits into the
+	 * low bits of its stream id: addresses below carry SID_BITS, and the SMMU entry is for exactly 0xa1.
+	 */
+	if (smmu_identity(0xa1, 0x0))
 		goto out;
 	{
 		static int16_t chunk[CHUNK_FRAMES * 2];
@@ -969,7 +1018,7 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 	/* 7. ASM: map the buffers, open a PCM playback stream, its format */
 	{
 		struct { uint16_t pool, nreg; uint32_t prop; uint32_t lsw, msw, size; } __attribute__((packed)) m = {
-			3 /* ADSP_MEMORY_MAP_SHMEM8_4K_POOL */, 1, 0, (uint32_t)AUDIO_PA, (uint32_t)(AUDIO_PA >> 32),
+			3 /* ADSP_MEMORY_MAP_SHMEM8_4K_POOL */, 1, 0, (uint32_t)AUDIO_PA, (uint32_t)(AUDIO_PA >> 32) | SID_BITS,
 			AUDIO_MAP_SIZE };
 		r = apr_cmd(APR_SVC_ASM, 0, (TONE_SESSION << 8) | 0, ASM_CMD_SHARED_MEM_MAP_REGIONS, &m, sizeof(m),
 			    ASM_CMDRSP_SHARED_MEM_MAP_REGIONS);
@@ -1034,7 +1083,8 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 		while (link_ms() < end && wdone < total) {
 			while (sent < total && sent < wdone + 4) {
 				uint64_t pa = AUDIO_PA + (sent % NBUF) * (uint64_t)chunk_bytes;
-				uint32_t w[8] = { (uint32_t)pa, (uint32_t)(pa >> 32), map_handle, chunk_bytes, sent, 0, 0, 0 };
+				uint32_t w[8] = { (uint32_t)pa, (uint32_t)(pa >> 32) | SID_BITS, map_handle, chunk_bytes, sent, 0, 0,
+						  0 };
 				if (apr_send_p(APR_SVC_ASM, TONE_PORT, sent % NBUF, ASM_DATA_CMD_WRITE_V2, w, sizeof(w),
 					       sent >= 3) < 0)
 					break;

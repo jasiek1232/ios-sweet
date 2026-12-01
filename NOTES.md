@@ -82,6 +82,18 @@
   basic result, no 0x100f5; no SMP2P state change (no ERR-FATAL). Nothing else ran (stopped there). Unknown yet whether
   AFE answers anything. Run 2 adds: AFE ping (DEVICE_STOP 0x1002) first, 10 s per vote, votes non-fatal (LPI pins
   then skipped unless TONE_LPI=1), 5 s of late-answer listening, SMP2P dump and the ADSP crash reason (smem 423).
+- **Step 3b run 2 (Jan, 2026-12-01, `tone2.txt`, live log ios-log143..146):** AFE DEVICE_STOP 0x1002 at t=2.7 s: no
+  answer in 5 s. HW vote block 3 (MACRO): no answer in 10 s. **HW vote block 4 (DCODEC): answered in 34 ms**,
+  0x100f5 handle 0x17 (header 0x181). AFE_SVC_CMD_SET_PARAM (V1) clock set: no answer. Devote: no answer (downstream
+  sends devotes without waiting - probably normal). SMP2P in slave-kernel 6 (no ERR-FATAL); smem 423 = "SFR Init: wdog
+  or kernel error suspected." (most likely the default boot string, not a crash: the DSP kept answering).
+  From miami.dts: the only vote this platform uses is `lpass_audio_hw_vote` = audio-ref-clk codec-ext-clk-src 0xb
+  (DCODEC block) - for lpi_pinctrl, bolero and the sound card; msm-audio-ion iommus <0xa1 0x0> with
+  qcom,smmu-sid-mask 0xf (downstream ORs (0xa1 & 0xf) << 32 into buffer addresses given to the ADSP); sound card
+  "holi-9370_aw882xx-snd-card", qcom,msm-mi2s-master all 1. Guess: this ADSP build wants the downstream (V2/V3,
+  param header v3 with instance id) set-param commands and silently drops some V1 ones.
+  Run 3: DCODEC vote only (retried for 15 s if silent), set-param tries V1 then V2/V3 (SVC 0x100FC, PORT 0x100FA)
+  and keeps what answers, SMR for exactly 0xa1 (mask 0) and addresses with 1 << 32 (SID bits).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
