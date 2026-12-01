@@ -154,6 +154,11 @@
   services with only remoteproc + pd-mapper + PDR, no audiopd daemon - so the audio PD may not need us there.
   Run 10: heap 3 MB like Android's libadsprpc (memlen 3 MB for the audio static PD; runs 5-9 gave the whole 8 MB;
   TONE_HEAP_MB), and ASM probed every ~3 s for 24 s after the audio PD start.
+- **Run 10 (`tone10.txt`):** heap 3 MB: same as before (create 0, same 88 listener calls), ASM silent for 30 s.
+  Found the downstream audio driver: LineageOS/android_kernel_motorola_sm6375 (lineage-23.2) techpack/audio (apr.c,
+  apr_tal_rpmsg.c, q6core.c, q6afe.c) - fetched to the session scratchpad (not in git). q6core: GET_STATE param
+  non-zero = ready, **5 = ADSP_MODULES_READY_AVS_STATE** ("ADSP state up with all modules loaded"); we always
+  stopped at 1. Run 11: poll GET_STATE for 20 s after the audio PD start and print each change.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

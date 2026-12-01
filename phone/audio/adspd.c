@@ -1616,14 +1616,23 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 		printf("tone: audio PD %s\n", r ? "NOT started (see above)" : "started");
 		service(5000);		/* its calls to the listener, if any, show here */
 		printf("tone: listener served %d calls so far\n", lst_calls);
-		/* run 9: everything loaded, AFE/ASM/ADM still silent 5 s later - watch whether ASM wakes up later */
-		for (int i = 0; i < 8; i++) {
-			uint32_t h0 = 0;
-			if (apr_cmd(APR_SVC_ASM, 0, (TONE_SESSION << 8) | 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &h0, 4, 0) >= 0) {
-				printf("tone: ASM answers %d s after the audio PD\n", 5 + 3 * i);
-				break;
-			}
+		/*
+		 * Run 10: ASM still silent 30 s after the audio PD. Downstream q6core (Moto sm6375 kernel techpack/audio
+		 * dsp/q6core.c) reads AVCS_CMD_ADSP_EVENT_GET_STATE as: non-zero = ready, 5 =
+		 * ADSP_MODULES_READY_AVS_STATE ("ADSP state up with all modules loaded"). We only ever waited for 1.
+		 * Watch it for 20 s now.
+		 */
+		int last = -100;
+		for (int i = 0; i < 20; i++) {
+			core_state = -1;
+			apr_send_p(APR_SVC_ADSP_CORE, 0, next_token++, AVCS_CMD_ADSP_EVENT_GET_STATE, NULL, 0, 1);
 			service(1000);
+			if (core_state != last)
+				printf("[%6llu] tone: ADSP state %d%s\n", (unsigned long long)link_ms(), core_state,
+				       core_state == 5 ? " (AVS up, all modules loaded)" : core_state == 1 ? " (ready)" : "");
+			last = core_state;
+			if (core_state == 5)
+				break;
 		}
 	}
 
