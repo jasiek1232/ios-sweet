@@ -239,6 +239,9 @@
   DRV2 0x36 from the DT) by strength/255 with a floor of 12; while running it rewrites them when the wanted strength
   moves by more than 8 (follows a fade-in). `adspd haptic MS LEVEL` to feel levels by hand. Guess: below DRV2 ~12
   the f0 tracking may lose the motor - the floor may need tuning.
+- **Step 5b run (2026-12-01): works.** User: the manual `adspd haptic 500 LEVEL` runs worked, iOS adjusts its
+  haptics, keyboard taps no longer as strong as before. adspd.log: strengths 2 .. 255/255 following the peaks
+  (138 .. 17695). Not reported: which manual levels were still felt (floor 12 untested in isolation).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
