@@ -241,7 +241,8 @@ if [[ -n ${WIFI_PKG:-} ]]; then
 	fi
 	rm -rf "$wstage"
 fi
-# Audio (branch audio): VirtualAudio back on when SweetAudio.driver is there (sweet-root-tweaks.py speaker step)
+# Audio (branch audio): VirtualAudio back on when SweetAudio.driver is there (sweet-root-tweaks.py speaker step),
+#   and MobileGestalt's cache says Taptic Engine so iOS plays its haptics for adspd (haptics step)
 #   optional: AUDIO_FW=DIR   laid out like the phone's /var/local/fw for audio: adsp/ (the ADSP firmware + .jsn),
 #             dsp/ (the dsp partition: adsp/*.so ...), acdb/ (adsp_avs_config.acdb from the vendor partition) - your own
 #             files, kept out of git; simplest: scp -O -r root@192.168.7.2:/var/local/fw/{adsp,dsp,acdb} DIR/
@@ -249,6 +250,7 @@ fi
 #   ADSPD_JOB=0 leaves it out, ADSPD_ATT=DB sets the amp's level (dB under its loudest, default 6)
 echo "== audio"
 python3 "$here/sweet-root-tweaks.py" --only speaker "$mnt"
+python3 "$here/sweet-root-tweaks.py" --only haptics "$mnt"
 if [[ -n ${AUDIO_FW:-} ]]; then
 	for d in adsp dsp acdb; do
 		[[ -d $AUDIO_FW/$d ]] || { echo "AUDIO_FW=$AUDIO_FW needs adsp/, dsp/ and acdb/" >&2; exit 1; }

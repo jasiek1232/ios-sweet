@@ -48,7 +48,13 @@ screen (image versions v8-v14 in NOTES.md):
                   the plug-in's devices, and crashed mediaserverd only with no audio device at all (branch audio,
                   2026-12-01: sound from adspd's boot job)
 
-  sudo sweet-root-tweaks.py --only network|stockapps|speaker MOUNTED_ROOT   just that step (metal-install.sh)
+  haptics         (only with SweetAudio.driver too) MobileGestalt's cache says the phone has a Taptic Engine
+                  (tools/sweet-gestalt.py's answers, written into the image's com.apple.MobileGestalt.plist; the
+                  original kept beside it as .sweet-orig): iOS then plays its haptics on the plug-in's Actuator,
+                  adspd drives the motor (branch audio, step 5, 2026-12-01). MobileGestalt writes that cache at the
+                  first boot: an image that never booted has none, then run sweet-gestalt.py haptics once + reboot.
+
+  sudo sweet-root-tweaks.py --only network|stockapps|speaker|haptics MOUNTED_ROOT   just that step (metal-install.sh)
 """
 import glob, os, plistlib, shutil, sys, uuid
 
@@ -167,6 +173,36 @@ def speaker(root):
         print('speaker: VirtualAudio.plugin NOT FOUND')
 
 
+def haptics(root):
+    if not os.path.isdir(os.path.join(root, 'System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver')):
+        print('haptics: no SweetAudio.driver - MobileGestalt left alone')
+        return
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('sweet_gestalt', os.path.join(os.path.dirname(
+        os.path.abspath(__file__)), 'sweet-gestalt.py'))
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    path = os.path.join(root, g.CACHE.lstrip('/'))
+    if not os.path.exists(path):
+        print('haptics: no MobileGestalt cache in this image (never booted) - after the first boot run '
+              'tools/sweet-gestalt.py haptics and reboot')
+        return
+    data = load(path)
+    extra = data.setdefault('CacheExtra', {})
+    want = {g.mgkey(k): v for k, v in g.HAPTICS.items()}
+    if all(extra.get(k) == v for k, v in want.items()):
+        print('haptics: MobileGestalt already says Taptic Engine')
+        return
+    if not os.path.exists(path + '.sweet-orig'):
+        shutil.copy2(path, path + '.sweet-orig')
+        st = os.stat(path)
+        os.chown(path + '.sweet-orig', st.st_uid, st.st_gid)
+    extra.update(want)
+    st = os.stat(path)
+    save(path, data, st.st_uid, st.st_gid, st.st_mode & 0o7777)
+    print('haptics: MobileGestalt says Taptic Engine (%d answers set)' % len(want))
+
+
 def network(root):
     """A Wi-Fi service for en0 in configd's preferences, as configd itself writes it when en0 exists at its start
     (copied from the phone, 2026-11-30); its System/__VERSION__ keys are kept."""
@@ -256,17 +292,18 @@ def main():
     only = None
     if len(args) == 3 and args[0] == '--only':
         only, args = args[1], args[2:]
-    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')) or only not in (None, 'network', 'stockapps', 'speaker'):
+    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')) or only not in (None, 'network', 'stockapps', 'speaker', 'haptics'):
         sys.exit(__doc__)
     root = args[0]
     if only:
-        {'network': network, 'stockapps': stockapps, 'speaker': speaker}[only](root)
+        {'network': network, 'stockapps': stockapps, 'speaker': speaker, 'haptics': haptics}[only](root)
         return
     launchd(root)
     containers(root)
     activation(root)
     audio(root)
     speaker(root)
+    haptics(root)
     network(root)
     stockapps(root)
     merge_pref(root, 'com.apple.migration', {
