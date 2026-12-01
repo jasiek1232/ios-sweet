@@ -56,7 +56,7 @@ def fetch(path=CACHE):
 
 
 def push(data):
-    ssh(f"cat > '{CACHE}' && sync", input=data)
+    ssh(f"cat > '{CACHE}'", input=data)  # no sync on the phone: on disk within ~30 s
 
 
 def show(pl):
@@ -89,7 +89,7 @@ def main():
         print('Set. Wait 30 s, then reboot the phone.')
     elif cmd == 'undo':
         if subprocess.run(['ssh', HOST, f"test -f '{ORIG}'"]).returncode == 0:
-            ssh(f"cat '{ORIG}' > '{CACHE}' && sync")
+            ssh(f"cat '{ORIG}' > '{CACHE}'")
         elif os.path.exists(LOCAL_BACKUP):
             push(open(LOCAL_BACKUP, 'rb').read())
         else:
