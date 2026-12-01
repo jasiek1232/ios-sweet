@@ -59,11 +59,24 @@
   USM 0xc, LSM 0xd -> upstream Linux service ids are right. adspd now takes the header length from hdr_field.
   Step 2 done. Next (step 3, speaker tone): LPASS core HW vote + LPI pins for secondary MI2S, AW882xx over I2C (SE
   0x4c90000), AFE port 0x1002 config/start, ASM stream + ADM COPP + routing, shared memory map (apps SMMU SID 0xa1).
-- **Step 3a (offline, not run yet): `adspd amp`, read-only.** phone/audio/qi2c.c = the kernel fuel-gauge GENI I2C
+- **Step 3a: `adspd amp`, read-only - WORKS (Jan, 2026-11-30).** phone/audio/qi2c.c = the kernel fuel-gauge GENI I2C
   driver (0128) ported to userland for QUP1 **SE4** (i2c@4c90000; Linux gcc-sm6375.c: S4 halt 0x534d8, vote
-  0x7900c bit 25, RCG 0x534dc; pins gpio4/5 function 1 = qup14, pull-up - pinctrl-sm6375.c). Probes 0x08/0x09
-  pm8008, 0x2c, 0x34/0x35 AW882xx, 0x42 FSA4480, 0x5a haptic (1-byte read of reg 0), then the amps' 16-bit
-  registers 0x00-0x0f. Amp DT: no reset GPIO, irq gpio59 (0x34) / gpio100 (0x35). `adspd i2c ADDR REG [N]`.
+  0x7900c bit 25, RCG 0x534dc; pins gpio4/5 function 1 = qup14, pull-up - pinctrl-sm6375.c). Amp DT: no reset GPIO,
+  irq gpio59 (0x34) / gpio100 (0x35). `adspd i2c ADDR REG [N]`. Observed: 0x34, 0x35, 0x42 answer; 0x08/0x09/0x2c/0x5a
+  do not. **Both amps are AW88261 (reg 0 = 0x2113)**, same power-on registers 0x00-0x0f: `2113 0000 0100 ffff 3343 0000
+  04e8 0010 0076 3940 0030 01e0 1c64 001b 4abb 4ebb` (SYSCTRL 0x3343 = PWDN + AMPPD + HMUTE set; I2SCTRL1 0x04e8 =
+  48 kHz, 64 fs BCLK, 32-bit slots, Philips). The vendor register file aw882xx_acf.bin is not available: going without.
+- **Step 3b (written 2026-12-01, NOT run yet): `adspd tone [SECS] [afe]`.** Formats from Linux q6afe/q6asm/q6adm and
+  aw88261.c (copies in the session scratchpad, not in git). Order: bring_up (= up), AFE HW vote blocks 3 + 4
+  (0x100f4), LPI CFG gpio10/11 func 1, gpio12/13 func 2, 8 mA, no pull (0xa7c0000 + 0x1000*pin; slew untouched),
+  AFE_SVC_CMD_SET_PARAM clock SEC_MI2S_IBIT (0x102) = 48000*bits*2, attri 1, AFE SET_PARAM_V2 I2S config port
+  0x1002 (SD0, stereo, WS internal), DEVICE_START; amp 0x34: I2SCTRL1 low byte 0x08 (16-bit, 32 fs) or 0xe8
+  (TONE_BITS=32), PWDN off, PLL check (SYSST & 0x11), AMPPD off, volume -TONE_ATT dB (default 12), HMUTE/ULS_HMUTE off.
+  `afe` stops there (silence; proves the clock + PLL). Full: SMMU identity bank for stream 0xa1/0xf (copied from
+  radio.c), 8 x 9600-byte buffers of 440 Hz at -6 dBFS at **0xa1800000** (low pool, after WLAN's 16 MB), ASM map
+  (pool 3) -> handle, OPEN_WRITE_V3 session 1 (ports 0x0101, NULL POPP, PCM v2), MEDIA_FMT_UPDATE_V2, ADM
+  DEVICE_OPEN_V5 (port 0x1002, NULL_COPP 0x10312) -> COPP id, MATRIX_MAP_ROUTINGS_V5, RUN_V2, writes 4 in flight;
+  then teardown in reverse. Guesses: SD0 is the speaker data line; the amp works on defaults without the acf.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
