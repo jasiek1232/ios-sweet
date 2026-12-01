@@ -204,6 +204,12 @@
   back from HAL.disabled, /var/local/fw/{adsp,dsp,acdb}, adspd + job); the amp's aw882xx_pid_2113_acf.bin unused;
   earpiece amp 0x35, mics/headset (WCD9370), haptics not done; whether the audio PD is needed now (TONE_NO_AUDIOPD=1)
   untested.
+- **Fresh images get audio (written 2026-12-01, untested on a real fresh image):** sweet-root-tweaks.py `speaker`
+  step (also `--only speaker`): VirtualAudio.plugin back from HAL.disabled only when SweetAudio.driver is in
+  /System/Library/Audio/Plug-Ins/HAL (runs after the `audio` step that disables it). metal-install.sh: with WIFI_PKG
+  also installs plugins/SweetAudio.driver (same artifact as adspd); AUDIO_FW=DIR copies adsp/ dsp/ acdb/ into
+  /private/var/local/fw (simplest source: scp -O -r root@192.168.7.2:/var/local/fw/{adsp,dsp,acdb} DIR/); adds
+  org.sweet.adspd when adspd + plug-in + adsp.mdt + adsp_avs_config.acdb are in (ADSPD_JOB=0 off, ADSPD_ATT=DB).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

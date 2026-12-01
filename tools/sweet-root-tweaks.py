@@ -43,7 +43,12 @@ screen (image versions v8-v14 in NOTES.md):
                   (2026-11-30); offline like this it is untested - if the apps are missing after
                   the first boot, run tools/sweet-stock-apps.sh install once.
 
-  sudo sweet-root-tweaks.py --only network|stockapps MOUNTED_ROOT   just that step (metal-install.sh)
+  speaker         (only when SweetAudio.driver is in System/Library/Audio/Plug-Ins/HAL - metal-install.sh with
+                  WIFI_PKG puts it there) VirtualAudio.plugin back from HAL.disabled: it builds iOS's speaker route on
+                  the plug-in's devices, and crashed mediaserverd only with no audio device at all (branch audio,
+                  2026-12-01: sound from adspd's boot job)
+
+  sudo sweet-root-tweaks.py --only network|stockapps|speaker MOUNTED_ROOT   just that step (metal-install.sh)
 """
 import glob, os, plistlib, shutil, sys, uuid
 
@@ -146,6 +151,22 @@ def audio(root):
         print('StartRecorderServer off', os.path.relpath(conf, root))
 
 
+def speaker(root):
+    if not os.path.isdir(os.path.join(root, 'System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver')):
+        print('speaker: no SweetAudio.driver - VirtualAudio stays off')
+        return
+    on = os.path.join(root, 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin')
+    off = os.path.join(root, 'Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin')
+    if os.path.isdir(on):
+        print('speaker: VirtualAudio.plugin already on')
+    elif os.path.isdir(off):
+        os.makedirs(os.path.dirname(on), exist_ok=True)
+        shutil.move(off, on)
+        print('speaker: VirtualAudio.plugin back on')
+    else:
+        print('speaker: VirtualAudio.plugin NOT FOUND')
+
+
 def network(root):
     """A Wi-Fi service for en0 in configd's preferences, as configd itself writes it when en0 exists at its start
     (copied from the phone, 2026-11-30); its System/__VERSION__ keys are kept."""
@@ -235,16 +256,17 @@ def main():
     only = None
     if len(args) == 3 and args[0] == '--only':
         only, args = args[1], args[2:]
-    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')) or only not in (None, 'network', 'stockapps'):
+    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')) or only not in (None, 'network', 'stockapps', 'speaker'):
         sys.exit(__doc__)
     root = args[0]
     if only:
-        {'network': network, 'stockapps': stockapps}[only](root)
+        {'network': network, 'stockapps': stockapps, 'speaker': speaker}[only](root)
         return
     launchd(root)
     containers(root)
     activation(root)
     audio(root)
+    speaker(root)
     network(root)
     stockapps(root)
     merge_pref(root, 'com.apple.migration', {

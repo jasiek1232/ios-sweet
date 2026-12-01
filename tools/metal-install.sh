@@ -229,8 +229,41 @@ if [[ -n ${WIFI_PKG:-} ]]; then
 	[[ -s $wstage/bin/wland ]] || { echo "$WIFI_PKG has no bin/wland" >&2; exit 1; }
 	install -d -o 0 -g 0 -m 755 "$mnt/private/var/local/bin"
 	for f in "$wstage"/bin/*; do install -o 0 -g 0 -m 755 "$f" "$mnt/private/var/local/bin/"; echo "wifi: ${f##*/}"; done
+	# the speaker (branch audio): the audio server's plug-in from the same artifact
+	if [[ -d $wstage/plugins/SweetAudio.driver ]]; then
+		hal="$mnt/System/Library/Audio/Plug-Ins/HAL"
+		rm -rf "$hal/SweetAudio.driver"
+		cp -a "$wstage/plugins/SweetAudio.driver" "$hal/"
+		chown -R 0:0 "$hal/SweetAudio.driver"
+		chmod 755 "$hal/SweetAudio.driver" "$hal/SweetAudio.driver/SweetAudio"
+		chmod 644 "$hal/SweetAudio.driver/Info.plist"
+		echo "audio: SweetAudio.driver"
+	fi
 	rm -rf "$wstage"
 fi
+# Audio (branch audio): VirtualAudio back on when SweetAudio.driver is there (sweet-root-tweaks.py speaker step)
+#   optional: AUDIO_FW=DIR   laid out like the phone's /var/local/fw for audio: adsp/ (the ADSP firmware + .jsn),
+#             dsp/ (the dsp partition: adsp/*.so ...), acdb/ (adsp_avs_config.acdb from the vendor partition) - your own
+#             files, kept out of git; simplest: scp -O -r root@192.168.7.2:/var/local/fw/{adsp,dsp,acdb} DIR/
+#   the boot job org.sweet.adspd (adspd auto) is added when adspd, SweetAudio.driver and AUDIO_FW are all in;
+#   ADSPD_JOB=0 leaves it out, ADSPD_ATT=DB sets the amp's level (dB under its loudest, default 6)
+echo "== audio"
+python3 "$here/sweet-root-tweaks.py" --only speaker "$mnt"
+if [[ -n ${AUDIO_FW:-} ]]; then
+	for d in adsp dsp acdb; do
+		[[ -d $AUDIO_FW/$d ]] || { echo "AUDIO_FW=$AUDIO_FW needs adsp/, dsp/ and acdb/" >&2; exit 1; }
+	done
+	[[ -f $AUDIO_FW/adsp/adsp.mdt && -f $AUDIO_FW/acdb/adsp_avs_config.acdb ]] ||
+		{ echo "AUDIO_FW=$AUDIO_FW: no adsp/adsp.mdt or acdb/adsp_avs_config.acdb" >&2; exit 1; }
+	install -d -o 0 -g 0 -m 755 "$mnt/private/var/local/fw"
+	for d in adsp dsp acdb; do
+		rm -rf "$mnt/private/var/local/fw/$d"
+		cp -a "$AUDIO_FW/$d" "$mnt/private/var/local/fw/"
+	done
+	chown -R 0:0 "$mnt/private/var/local/fw"
+	echo "audio: firmware adsp $(ls "$mnt/private/var/local/fw/adsp" | wc -l) files, dsp $(find "$mnt/private/var/local/fw/dsp" -type f | wc -l), acdb $(ls "$mnt/private/var/local/fw/acdb" | wc -l)"
+fi
+export ADSPD_JOB=${ADSPD_JOB-1} ADSPD_ATT=${ADSPD_ATT:-}
 if [[ -n ${WIFI_FW:-} ]]; then
 	[[ -d $WIFI_FW/modem && -d $WIFI_FW/rmtfs ]] || { echo "WIFI_FW=$WIFI_FW needs modem/ and rmtfs/" >&2; exit 1; }
 	install -d -o 0 -g 0 -m 755 "$mnt/private/var/local/fw"
@@ -311,6 +344,29 @@ if os.environ.get('WLAND_JOB') == '1' and os.path.exists(os.path.join(os.environ
     print('org.sweet.wland added (Wi-Fi at boot; log /var/local/wland.log)')
 elif os.environ.get('WLAND_JOB') == '0' and plist['LaunchDaemons'].pop(wkey, None) is not None:
     print('org.sweet.wland removed (WLAND_JOB=0)')
+# the speaker at boot (same job as tools/sweet-launchd.py adspd add): only with adspd, the plug-in and the firmware
+akey = '/System/Library/LaunchDaemons/org.sweet.adspd.plist'
+m = os.environ['MNT']
+have = all(os.path.exists(os.path.join(m, x)) for x in (
+    'private/var/local/bin/adspd', 'System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver',
+    'private/var/local/fw/adsp/adsp.mdt', 'private/var/local/fw/acdb/adsp_avs_config.acdb'))
+if os.environ.get('ADSPD_JOB') == '1' and have:
+    job = {
+        'Label': 'org.sweet.adspd',
+        'ProgramArguments': ['/private/var/local/bin/adspd', 'auto'],
+        'RunAtLoad': True,
+        'UserName': 'root',
+        'StandardOutPath': '/dev/console',
+        'StandardErrorPath': '/dev/console',
+    }
+    if os.environ.get('ADSPD_ATT'):
+        job['EnvironmentVariables'] = {'ADSPD_ATT': str(int(os.environ['ADSPD_ATT']))}
+    plist['LaunchDaemons'][akey] = job
+    print('org.sweet.adspd added (the speaker at boot; log /var/local/adspd.log)')
+elif os.environ.get('ADSPD_JOB') == '1':
+    print('org.sweet.adspd: not added (needs adspd, SweetAudio.driver and AUDIO_FW in the image)')
+elif os.environ.get('ADSPD_JOB') == '0' and plist['LaunchDaemons'].pop(akey, None) is not None:
+    print('org.sweet.adspd removed (ADSPD_JOB=0)')
 # JOBS_OFF: Apple daemons that cannot work on this hardware and make their clients wait forever (same marking
 # as tools/sweet-launchd.py off, so `sweet-launchd.py on LABEL` undoes it on the phone)
 want = os.environ.get('JOBS_OFF', '').split()
