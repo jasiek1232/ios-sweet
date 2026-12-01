@@ -642,6 +642,8 @@ static int amp_probe(void)
 #define AW_PLL_OK	0x0011			/* SYSST: CLKS (bit 4) | PLLS (bit 0) */
 
 /* send, then wait for RSP (when not 0: its own answer opcode) or the basic result for OPCODE; ADSP status, -1 timeout */
+static unsigned apr_timeout_ms = 2000;
+
 static int apr_cmd(uint8_t svc, uint16_t port, uint32_t token, uint32_t opcode, const void *pl, uint32_t len,
 		   uint32_t rsp)
 {
@@ -650,7 +652,7 @@ static int apr_cmd(uint8_t svc, uint16_t port, uint32_t token, uint32_t opcode, 
 		printf("apr: send of %#x failed\n", opcode);
 		return -1;
 	}
-	uint64_t end = link_ms() + 2000;
+	uint64_t end = link_ms() + apr_timeout_ms;
 	while (link_ms() < end) {
 		link_poll(10);
 		smp2p_service();
@@ -662,15 +664,17 @@ static int apr_cmd(uint8_t svc, uint16_t port, uint32_t token, uint32_t opcode, 
 			r0 = res_seq;	/* "ok" first, the real answer still to come */
 		}
 	}
-	printf("apr: no answer to %#x in 2 s\n", opcode);
+	printf("[%6llu] apr: no answer to %#x in %u ms\n", (unsigned long long)link_ms(), opcode, apr_timeout_ms);
 	return -1;
 }
 
 static int afe_vote(uint32_t block, uint32_t *handle)
 {
 	struct { uint32_t block; char name[8]; } __attribute__((packed)) v = { block, "adspd" };
+	apr_timeout_ms = 10000;		/* run 1 (2026-12-01): no answer at all in 2 s */
 	int r = apr_cmd(APR_SVC_AFE, 0, block, AFE_CMD_HW_VOTE, &v, sizeof(v), AFE_CMD_RSP_HW_VOTE);
-	*handle = rsp_w[0];
+	apr_timeout_ms = 2000;
+	*handle = r ? 0 : rsp_w[0];
 	printf("tone: LPASS core HW vote, block %u: %s (handle %#x)\n", block, r ? "FAILED" : "ok", *handle);
 	return r;
 }
@@ -882,17 +886,32 @@ static int tone(unsigned secs, int full, unsigned bits, unsigned att_db)
 	if (bring_up())
 		return 1;
 
+	/*
+	 * 0. Does AFE answer at all? (run 1: the HW vote got no answer.) DEVICE_STOP of a port that never started is
+	 * harmless; any result, even an error, means the AFE service is there and listening.
+	 */
+	{
+		uint16_t stop[2] = { AFE_PORT_SEC_MI2S_RX, 0 };
+		apr_timeout_ms = 5000;
+		int r = apr_cmd(APR_SVC_AFE, 0, AFE_PORT_SEC_MI2S_RX, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0);
+		apr_timeout_ms = 2000;
+		printf("tone: AFE ping (stop port %#x): %s\n", AFE_PORT_SEC_MI2S_RX,
+		       r < 0 ? "NO ANSWER - the AFE service does not respond" : "AFE answers");
+	}
+
 	/* 1. LPASS core HW votes: the LPI pins and LPAIF need them (Linux lpass-lpi "core"/"audio" clocks) */
-	if (afe_vote(AFE_HW_MACRO_BLOCK, &h_macro))
-		goto out;
-	v_macro = 1;
-	if (afe_vote(AFE_HW_DCODEC_BLOCK, &h_dcodec))
-		goto out;
-	v_dcodec = 1;
+	if (afe_vote(AFE_HW_MACRO_BLOCK, &h_macro) == 0)
+		v_macro = 1;
+	if (afe_vote(AFE_HW_DCODEC_BLOCK, &h_dcodec) == 0)
+		v_dcodec = 1;
 
 	/* 2. LPI pins: gpio10 SCK, gpio11 WS (function 1), gpio12 SD0, gpio13 SD1 (function 2) */
 	static const struct { unsigned pin, func; } pins[] = { { 10, 1 }, { 11, 1 }, { 12, 2 }, { 13, 2 } };
-	for (unsigned i = 0; i < 4; i++) {
+	const char *el = getenv("TONE_LPI");
+	int do_lpi = (v_macro && v_dcodec) || (el && atoi(el) == 1);
+	if (!do_lpi)
+		printf("tone: LPI pins NOT touched (no HW vote: their registers may be unclocked; TONE_LPI=1 forces)\n");
+	for (unsigned i = 0; do_lpi && i < 4; i++) {
 		uint64_t pa = LPI_TLMM_PA + pins[i].pin * 0x1000ull;
 		printf("lpi: gpio%u cfg %08x", pins[i].pin, rd32(pa));
 		wr32(pa, LPI_CFG(pins[i].func));
@@ -1049,7 +1068,21 @@ out:
 		afe_devote(AFE_HW_DCODEC_BLOCK, h_dcodec);
 	if (v_macro)
 		afe_devote(AFE_HW_MACRO_BLOCK, h_macro);
-	service(500);
+	printf("tone: listening 5 s more for late answers\n");
+	service(5000);
+	smp2p_show();
+	{
+		uint64_t pa;
+		uint32_t sz;
+		char why[129] = { 0 };
+		if (smem_get(SMEM_HOST_GLOBAL, 423, &pa, &sz) == 0 && sz) {	/* ADSP crash reason (Linux qcom_q6v5) */
+			pm_rd(pa, why, sz < 128 ? (sz + 3) & ~3u : 128);
+			why[sz < 128 ? sz : 128] = 0;
+			printf("adsp crash reason (smem 423, %u bytes): \"%s\"\n", sz, why);
+		} else {
+			printf("adsp crash reason: none (smem 423 not allocated)\n");
+		}
+	}
 	printf("tone: %s\n", rc ? "did NOT finish cleanly (see above)" : "done");
 	return rc;
 }

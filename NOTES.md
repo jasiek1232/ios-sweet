@@ -77,6 +77,11 @@
   (pool 3) -> handle, OPEN_WRITE_V3 session 1 (ports 0x0101, NULL POPP, PCM v2), MEDIA_FMT_UPDATE_V2, ADM
   DEVICE_OPEN_V5 (port 0x1002, NULL_COPP 0x10312) -> COPP id, MATRIX_MAP_ROUTINGS_V5, RUN_V2, writes 4 in flight;
   then teardown in reverse. Guesses: SD0 is the speaker data line; the amp works on defaults without the acf.
+- **Step 3b run 1 (Jan, 2026-12-01, `tone1.txt`): ADSP boot + APR ready as before (core state 1 on the first
+  answer), then AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST (svc 4, 32 bytes, token 3) got NO answer at all in 2 s - no
+  basic result, no 0x100f5; no SMP2P state change (no ERR-FATAL). Nothing else ran (stopped there). Unknown yet whether
+  AFE answers anything. Run 2 adds: AFE ping (DEVICE_STOP 0x1002) first, 10 s per vote, votes non-fatal (LPI pins
+  then skipped unless TONE_LPI=1), 5 s of late-answer listening, SMP2P dump and the ADSP crash reason (smem 423).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
