@@ -279,6 +279,14 @@
   brightness as a property on the backlight-control service; if it uses an IOMFB selector instead, the log shows it.
 - **Every new kernel gets a fresh boot image** (user, 2026-12-02): mkadt -> mkpayload -> build-miami.sh -> mkshimboot,
   as MIAMI.md; no kernel swapping into an old image (tools/sweet-rekernel.py written and removed the same day).
+- **0135 run (ios-log171, 2026-12-02), observed:** backboardd `backlight-control -> 1 found`, SpringBoard -> AppleCLCD.
+  New at backboardd start: sel 84 (struct 4), sel 50 scalars 0x10000 0 (1.0), sel 68 scalars 7 then 6 (struct 8);
+  no setProperties at all. **Phone very laggy** (user): fb diag 64 swaps in ~7 min, "STALLED" 4-18 s, 40 GPUSLOW jobs
+  (20-36 ms) - the wifi4 boot in the same log: 1442 -> 3850 swaps, no GPUSLOW. CPU idle and free RAM look alike.
+  Guess: backboardd takes another display path once brightness control exists and waits on something AppleCLCD does
+  not give. Slider could not be tried (too laggy). Kernel build on the laptop: ~5 min.
+- **0136 (written):** boot-arg sweetbl_ctl=0 = no backlight-control / IODisplayParameters (wifi4 behaviour); the
+  sel 50/66/67/68/84 lines show the first 16 bytes of the struct input. Plan: A/B images by boot-args only.
 - **How iOS sets brightness here: unknown (was).** AppleCLCD (0046) logs every user-client selector >= 64 and the first use
   of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
   68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight

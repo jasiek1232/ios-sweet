@@ -1,0 +1,73 @@
+miami: brightness switches and argument logging (0136, on top of 0135). The 0135 kernel found by backboardd
+("backlight-control") made the phone very laggy (64 screen updates in ~7 minutes vs thousands, GPU jobs of
+20-36 ms): boot-arg sweetbl_ctl=0 leaves "backlight-control" and "IODisplayParameters" off (the wifi4 behaviour),
+so the cause can be found by boot-args alone. The brightness candidates' log lines (sel 50/66/67/68/84) now also
+show the first 16 bytes of a small struct input (68 SetParameter: 8 bytes, 84: 4 bytes).
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -307,6 +307,7 @@
+ static volatile uint32_t *sweet_dsi;
+ static IOLock *sweet_bl_lock;
+ static uint32_t sweet_bl_send = 1;      /* sweetbl boot-arg */
++static uint32_t sweet_bl_ctl = 1;       /* 0136: sweetbl_ctl=0: no backlight-control / IODisplayParameters */
+ static uint32_t sweet_bl_level;         /* last level sent, 0 = none yet */
+ static uint32_t sweet_bl_param = SWEET_BL_PARAM_MAX * 1757 / SWEET_BL_MAX;
+ static uint64_t sweet_bl_sent, sweet_bl_failed;
+@@ -318,12 +319,14 @@
+ sweet_bl_init(void)
+ {
+ 	PE_parse_boot_argn("sweetbl", &sweet_bl_send, sizeof(sweet_bl_send));
++	PE_parse_boot_argn("sweetbl_ctl", &sweet_bl_ctl, sizeof(sweet_bl_ctl));
+ 	sweet_bl_lock = IOLockAlloc();
+ 	if (sweet_bl_send) {
+ 		sweet_dsi = (volatile uint32_t *)ml_io_map(SWEET_DSI0_PA, SWEET_DSI0_SIZE);
+ 	}
+-	IOLog("SWEET BL: DSI0 %s (ctrl 0x%08x dma_ctrl 0x%08x)\n", sweet_dsi ? "mapped" : "not used (sweetbl=0 or map failed)",
+-	    sweet_dsi ? sweet_dsi_rd(0x004) : 0, sweet_dsi ? sweet_dsi_rd(DSI_DMA_CTRL_REG) : 0);
++	IOLog("SWEET BL: DSI0 %s (ctrl 0x%08x dma_ctrl 0x%08x), backlight-control %s (sweetbl_ctl)\n",
++	    sweet_dsi ? "mapped" : "not used (sweetbl=0 or map failed)",
++	    sweet_dsi ? sweet_dsi_rd(0x004) : 0, sweet_dsi ? sweet_dsi_rd(DSI_DMA_CTRL_REG) : 0, sweet_bl_ctl ? "on" : "OFF");
+ }
+ 
+ /* one DCS 0x51 (set_display_brightness) to the panel; true = the controller said the DMA is done */
+@@ -545,11 +548,13 @@
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	sweet_bl_init();
+-	setProperty("backlight-control", true);
+-	OSDictionary *blp = sweet_bl_params();
+-	if (blp != NULL) {
+-		setProperty("IODisplayParameters", blp);
+-		blp->release();
++	if (sweet_bl_ctl) {
++		setProperty("backlight-control", true);
++		OSDictionary *blp = sweet_bl_params();
++		if (blp != NULL) {
++			setProperty("IODisplayParameters", blp);
++			blp->release();
++		}
+ 	}
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+@@ -1073,9 +1078,18 @@
+ 		char an[32];
+ 		proc_selfname(an, sizeof(an));
+ 		uint32_t c = args->scalarInputCount;
+-		IOLog("SWEET BL: %s sel %u scalars %u: 0x%llx 0x%llx 0x%llx 0x%llx struct %u\n", an, selector, c,
++		/* 0136: and the first 16 bytes of a small struct input (68 SetParameter has 8, 84 has 4) */
++		uint8_t sb[16] = { 0 };
++		uint32_t sn = 0;
++		if (args->structureInputDescriptor == NULL && args->structureInput != NULL) {
++			sn = args->structureInputSize < sizeof(sb) ? args->structureInputSize : (uint32_t)sizeof(sb);
++			memcpy(sb, args->structureInput, sn);
++		}
++		IOLog("SWEET BL: %s sel %u scalars %u: 0x%llx 0x%llx 0x%llx 0x%llx struct %u: %02x%02x%02x%02x %02x%02x%02x%02x "
++		    "%02x%02x%02x%02x %02x%02x%02x%02x\n", an, selector, c,
+ 		    c > 0 ? args->scalarInput[0] : 0, c > 1 ? args->scalarInput[1] : 0, c > 2 ? args->scalarInput[2] : 0,
+-		    c > 3 ? args->scalarInput[3] : 0, args->structureInputSize);
++		    c > 3 ? args->scalarInput[3] : 0, args->structureInputSize, sb[0], sb[1], sb[2], sb[3], sb[4], sb[5],
++		    sb[6], sb[7], sb[8], sb[9], sb[10], sb[11], sb[12], sb[13], sb[14], sb[15]);
+ 	}
+ 	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {
+ 		if (selector < 64) {
