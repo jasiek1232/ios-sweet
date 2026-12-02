@@ -1,0 +1,172 @@
+miami: the brightness marker on its own AppleARMBacklight (0137, on top of 0135/0136). Why 0135/0136 lagged
+(spindump + os_log + CoreBrightness disassembly, NOTES.md): CoreBrightness's CBDisplayContaineriOS findBacklight takes
+the first service with "backlight-control" only if it conforms to "AppleARMBacklight"; AppleCLCD did not, so its
+Display (DisplayCreateWithID, which also registers the main display with the EDR server) never came up, and
+QuartzCore's libEDR messages to backboardd's com.apple.libEDR.Notification port timed out on every frame. Now
+AppleCLCD publishes a child AppleARMBacklight with "backlight-control" and "IODisplayParameters" (AppleCLCD itself no
+longer has them). Both services' setProperties go to sweet_bl_set: "brightness-nits" (CoreBrightness's
+SetBLDriverNitsValue, 16.16 nits) -> DCS 0x51, linear 0..500 nits -> 9..3514; an IODisplayParameters brightness as
+before; everything logged ("SWEET BL: <proc> sets on <service>"). sweetbl_ctl=0: no AppleARMBacklight.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -307,7 +307,7 @@
+ static volatile uint32_t *sweet_dsi;
+ static IOLock *sweet_bl_lock;
+ static uint32_t sweet_bl_send = 1;      /* sweetbl boot-arg */
+-static uint32_t sweet_bl_ctl = 1;       /* 0136: sweetbl_ctl=0: no backlight-control / IODisplayParameters */
++static uint32_t sweet_bl_ctl = 1;       /* 0136: sweetbl_ctl=0: no backlight service (0137: no AppleARMBacklight) */
+ static uint32_t sweet_bl_level;         /* last level sent, 0 = none yet */
+ static uint32_t sweet_bl_param = SWEET_BL_PARAM_MAX * 1757 / SWEET_BL_MAX;
+ static uint64_t sweet_bl_sent, sweet_bl_failed;
+@@ -434,17 +434,30 @@
+ 	return n;
+ }
+ 
+-IOReturn
+-AppleCLCD::setProperties(OSObject *properties)
++/*
++ * 0137: what userland sets, for AppleCLCD and AppleARMBacklight alike. CoreBrightness (backboardd) only takes a
++ * backlight service that is an "AppleARMBacklight" (CBDisplayContaineriOS findBacklight: IOServiceGetMatchingServices
++ * {IOPropertyMatch {backlight-control}}, then IOObjectConformsTo "AppleARMBacklight"); AppleCLCD with the marker
++ * (0135/0136) was ignored, CoreBrightness's Display never came up and libEDR's notifications to it timed out on
++ * every frame (the lag). Its Display (DisplayCreateWithID) reads IODisplayParameters {brightness {value min max}}
++ * from that service and sets the brightness on it as "brightness-nits" (__DisplaySetBLDriverProperty from
++ * SetBLDriverNitsValue: nits as 16.16 fixed point) and on the framebuffer as "IOMFBBrightnessLevel"
++ * (SetIOMFBBrightness). brightness-nits goes to the panel, linear 0..SWEET_BL_NITS_MAX nits -> 9..3514.
++ */
++#define SWEET_BL_NITS_MAX       500     /* nits at DCS 0xdba (guess: no panel data) */
++
++static IOReturn
++sweet_bl_set(IOService *svc, const char *who, OSObject *properties)
+ {
+ 	static uint32_t calls;
+ 	char name[32];
+ 	proc_selfname(name, sizeof(name));
+ 	calls++;
+-	if (calls <= 60 || calls % 200 == 0) {
++	bool log = calls <= 80 || calls % 200 == 0;
++	if (log) {
+ 		OSSerialize *s = OSSerialize::withCapacity(1024);
+ 		if (s != NULL && properties != NULL && properties->serialize(s)) {
+-			IOLog("SWEET BL: %s setProperties #%u %.600s\n", name, calls, s->text());
++			IOLog("SWEET BL: %s sets on %s #%u %.600s\n", name, who, calls, s->text());
+ 		}
+ 		OSSafeReleaseNULL(s);
+ 	}
+@@ -452,26 +465,84 @@
+ 	if (d == NULL) {
+ 		return kIOReturnBadArgument;
+ 	}
++	uint32_t level = 0;
++	uint64_t v = 0;
++	OSNumber *nits = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
+ 	OSNumber *n = sweet_bl_find(d);
+-	if (n == NULL) {
+-		return kIOReturnSuccess;        /* accepted: logged above, nothing to do yet */
+-	}
+-	uint64_t v = n->unsigned64BitValue();
+-	uint32_t level = sweet_bl_from_param(v);
+-	sweet_bl_param = (uint32_t)(v > SWEET_BL_PARAM_MAX ? SWEET_BL_PARAM_MAX : v);
+-	OSDictionary *params = sweet_bl_params();
+-	if (params != NULL) {
+-		setProperty("IODisplayParameters", params);
+-		params->release();
++	if (nits != NULL) {
++		v = nits->unsigned64BitValue();         /* 16.16 */
++		uint64_t nv = v > ((uint64_t)SWEET_BL_NITS_MAX << 16) ? ((uint64_t)SWEET_BL_NITS_MAX << 16) : v;
++		level = SWEET_BL_MIN + (uint32_t)(nv * (SWEET_BL_MAX - SWEET_BL_MIN) / ((uint64_t)SWEET_BL_NITS_MAX << 16));
++		svc->setProperty("brightness-nits", nits);
++	} else if (n != NULL) {
++		v = n->unsigned64BitValue();
++		level = sweet_bl_from_param(v);
++		sweet_bl_param = (uint32_t)(v > SWEET_BL_PARAM_MAX ? SWEET_BL_PARAM_MAX : v);
++		OSDictionary *params = sweet_bl_params();
++		if (params != NULL) {
++			svc->setProperty("IODisplayParameters", params);
++			params->release();
++		}
++	} else {
++		return kIOReturnSuccess;        /* accepted: logged above, nothing for the panel */
+ 	}
+ 	bool ok = level == sweet_bl_level || sweet_dcs_brightness(level);
+-	if (calls <= 60 || !ok || calls % 200 == 0) {
+-		IOLog("SWEET BL: %s brightness %llu of %u -> panel %u %s (sent %llu, failed %llu)\n", name, v,
+-		    (unsigned)SWEET_BL_PARAM_MAX, level, ok ? "ok" : "NOT SENT", sweet_bl_sent, sweet_bl_failed);
++	if (log || !ok) {
++		IOLog("SWEET BL: %s %s %llu -> panel %u %s (sent %llu, failed %llu)\n", name,
++		    nits ? "brightness-nits (16.16)" : "brightness (of 65536)", v, level, ok ? "ok" : "NOT SENT",
++		    sweet_bl_sent, sweet_bl_failed);
+ 	}
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++AppleCLCD::setProperties(OSObject *properties)
++{
++	return sweet_bl_set(this, "AppleCLCD", properties);
++}
++
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++public:
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	return sweet_bl_set(this, "AppleARMBacklight", properties);
++}
++
++/* the backlight service CoreBrightness looks for, a child of AppleCLCD */
++static void
++sweet_bl_publish(IOService *fb)
++{
++	AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
++	if (bl == NULL || !bl->init()) {
++		IOLog("SWEET BL: no AppleARMBacklight\n");
++		OSSafeReleaseNULL(bl);
++		return;
++	}
++	bl->setProperty("backlight-control", true);
++	OSDictionary *blp = sweet_bl_params();
++	if (blp != NULL) {
++		bl->setProperty("IODisplayParameters", blp);
++		blp->release();
++	}
++	if (bl->attach(fb)) {
++		if (bl->start(fb)) {
++			bl->registerService();
++			IOLog("SWEET BL: AppleARMBacklight published (backlight-control, IODisplayParameters)\n");
++		} else {
++			bl->detach(fb);
++			IOLog("SWEET BL: AppleARMBacklight start failed\n");
++		}
++	}
++	bl->release();
++}
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -548,15 +619,10 @@
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	sweet_bl_init();
++	registerService();
+ 	if (sweet_bl_ctl) {
+-		setProperty("backlight-control", true);
+-		OSDictionary *blp = sweet_bl_params();
+-		if (blp != NULL) {
+-			setProperty("IODisplayParameters", blp);
+-			blp->release();
+-		}
++		sweet_bl_publish(this);         /* 0137: the marker is on its own AppleARMBacklight now */
+ 	}
+-	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;

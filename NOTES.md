@@ -287,6 +287,34 @@
   not give. Slider could not be tried (too laggy). Kernel build on the laptop: ~5 min.
 - **0136 (written):** boot-arg sweetbl_ctl=0 = no backlight-control / IODisplayParameters (wifi4 behaviour); the
   sel 50/66/67/68/84 lines show the first 16 bytes of the struct input. Plan: A/B images by boot-args only.
+- **0136 A/B (ios-log172 off / ios-log173 on, 2026-12-02), observed:** same shim as wifi4 (sha256 e28857bd2a2d5ba2),
+  ADT same size 12960 (bytes differ: mkadt random seed - guess). sweetbl_ctl=0: smooth like wifi4; default (marker
+  on): "slow as hell" again. So backlight-control / IODisplayParameters on AppleCLCD causes the lag. Arguments: sel 84
+  struct 00000000; sel 50 scalars 0x10000 0; sel 68 param 7 struct 00 00 20 00 00 00 00 00 (u64 LE 0x200000), param 6
+  struct all 0. Still no setProperties.
+- **Why the marker lags (spindump + os_log of the 0136 "on" boot, 2026-12-02 19:42), observed:** backboardd's
+  com.apple.root.default-qos thread sits in QuartzCore -> libEDR -> mach_msg, "blocked by turnstile waiting for
+  backboardd thread 0x15d (main) send port com.apple.libEDR.Notification"; display.primary waits for it, render-server
+  waits for display.primary. os_log: `EDR - send_port / transceive_data: mach_msg() => (ipc/send) timed out` and
+  `(ipc/rcv) timed out`, remote port com.apple.libEDR.Notification - ~900 times, only in the 0135/0136 boots with the
+  marker. CoreBrightness at start: `(CBU_ShouldWaitForALS) service not found ... timeout waiting for ALS arrival`,
+  `CBDisplayContaineriOS: failed to retrieve registry ID for display service 0`, CBColorFilter `no samples`. Guess:
+  CoreBrightness's display module never comes up (no "display service" it recognises), so the EDR server side in
+  backboardd's main thread never services com.apple.libEDR.Notification, and every EDR client message from
+  QuartzCore's display thread waits ~0.1 s for its timeout. Next: find in CoreBrightness what "display service" it
+  looks up (extract CoreBrightness + libEDR from the shared cache with ipsw, disassemble here).
+- **CoreBrightness disassembly (Jan's shared cache, ipsw dyld extract; binary not in git):** `-[CBDisplayContaineriOS
+  findBacklight]`: IOServiceGetMatchingServices({IOPropertyMatch {backlight-control}}), IOIteratorNext, then
+  IOObjectConformsTo(service, "AppleARMBacklight") - AppleCLCD does not conform, so it was skipped.
+  `_DisplayCreateWithID` reads IODisplayParameters {brightness {value, min, max}}, new-backlight-architecture,
+  digital-dimming-min-nits / user-accessible-max-nits (uint32 data, optional) and calls CBEDRServerAddMainDisplay
+  (the EDR server the lag waited on). Brightness goes out as "brightness-nits" on the backlight service
+  (`_SetBLDriverNitsValue` -> `___DisplaySetBLDriverProperty`, value nits * 65536) and "IOMFBBrightnessLevel" on the
+  framebuffer (`_SetIOMFBBrightness`).
+- **0137 (written, chain 0135-0137 applies):** AppleCLCD publishes a child `AppleARMBacklight` (IOService) with
+  backlight-control + IODisplayParameters; AppleCLCD itself no longer has them. setProperties of both ->
+  sweet_bl_set: brightness-nits -> DCS 0x51 linear 0..500 nits (SWEET_BL_NITS_MAX, guess) -> 9..3514; logs every
+  set. sweetbl_ctl=0: no AppleARMBacklight.
 - **How iOS sets brightness here: unknown (was).** AppleCLCD (0046) logs every user-client selector >= 64 and the first use
   of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
   68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight
