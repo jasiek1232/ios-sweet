@@ -384,7 +384,15 @@
 - **0140 (written, chain 0135-0140 applies):** traps 0/1 count per client on SweetSurfaceRef.use[2] and into the
   state page +0x18/+0x1c (dropped when the ref is freed); AppleCLCD holds category 0 on each surface of a SwapEnd
   until that frame has been copied (or replaced by a newer swap; a deferred frame keeps its holds).
-  sweetfb_hold=0 = no holds. AppleCLCD (0046) logs every user-client selector >= 64 and the first use
+  sweetfb_hold=0 = no holds.
+- **0140 run (ios-log182, sweetfbsyncms=12), observed:** user "better but not quite stable, like unstable 45 fps" (no
+  mention of flashes/artifacts). Presents 39.5-44.3/s while swiping; swaps per 5 s 253 / 215 / 227 / 269 (43-54/s);
+  present avg ~12.3 ms (max 31); ticks skipped ~4/s; GPU jobs avg rising to 8.7 ms with 262 jobs at 20-40 ms; jobs
+  ahead 4+: 216 (GPU queue builds up).
+- **0141 (written, chain 0135-0141 applies):** tick grid shifted by each copy's scan-line wait - 0.5 ms (aligns ticks
+  with the panel's frame start); a frame waits up to sweetfb_maxdefer ticks (default 30, was 4) before it is shown
+  unfinished; meant to run with sweetfbsyncms=2. Rate line adds phase shifts + avg scan-line wait. Remaining limit
+  after that, guess: GPU time per CA frame (5-40 ms at 840 MHz). AppleCLCD (0046) logs every user-client selector >= 64 and the first use
   of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
   68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight
   service that does not exist (IOK trace for backboardd).

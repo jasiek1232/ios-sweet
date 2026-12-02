@@ -1,0 +1,97 @@
+miami: the tick grid follows the panel, and a frame may wait longer for the GPU (0141). After 0140 (~44 frames/s,
+"unstable 45 fps"): a present took ~12.3 ms on average - up to sweetfbsyncms waiting for the GPU, ~6 ms waiting for
+the panel's write pointer to reach the top (0123), ~2.7 ms copying - so ticks were still skipped. (1) The wait for the
+scan line is how far a tick is from the panel's frame start: the next due time moves by that wait minus 0.5 ms, so
+the ticks drift onto the panel's frame start and the copies stop waiting (sweetfb_phase=0: off). (2) A frame the
+GPU has not finished is held back up to sweetfb_maxdefer ticks (default 30, was 4) before it is shown anyway, so a
+short GPU wait (sweetfbsyncms=2) no longer shows unfinished (black) frames; with 0140 the held frame's surfaces stay
+in use meanwhile. The per-10-s rate line also gives the phase shifts and the average scan-line wait.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -61,11 +61,13 @@
+ static uint64_t sweet_dg_vs_sent, sweet_dg_vs_nohandler, sweet_dg_vs_noport, sweet_dg_vs_err, sweet_dg_other_sent;
+ static uint64_t sweet_dg_swap_begin, sweet_dg_swap_end, sweet_dg_last_swap, sweet_dg_present_n, sweet_dg_present_max_ns, sweet_dg_present_total_ns;
+ /* 0138: the vsync timer's grid (see sweet_fb_rearm) */
+-static uint64_t sweet_fb_next_due, sweet_fb_period_abs, sweet_fb_ticks_skipped;
++static uint64_t sweet_fb_next_due, sweet_fb_period_abs, sweet_fb_ticks_skipped, sweet_fb_phase_shifts;
+ static uint64_t sweet_fb_rate_t0, sweet_fb_rate_p0;
+ static uint32_t sweet_fb_grid = 1;
+ static uint32_t sweet_fb_bigcpu = 7;  /* 0139: big CPU for backboardd's compositor thread (0 = off) */
+ static uint32_t sweet_fb_hold = 1;      /* 0140: sweetfb_hold=0: swapped surfaces are not marked in use */
++static uint32_t sweet_fb_maxdefer = 30; /* 0141: ticks a frame may wait for the GPU before it is shown anyway (was 4) */
++static uint32_t sweet_fb_phase = 1;     /* 0141: sweetfb_phase=0: the tick grid does not follow the panel */
+ static int sweet_dg_vs_lasterr;
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+@@ -183,6 +185,7 @@
+ static bool sweet_race;
+ static uint32_t sweet_race_top, sweet_race_end;	/* safe while the write pointer is at or below top, or at or past end */
+ static uint64_t sweet_race_waits, sweet_race_wait_ns, sweet_race_late;
++static uint64_t sweet_race_last_ns;     /* 0141: the last copy's wait for the scan line */
+ 
+ static inline uint32_t
+ sweet_dpu_rd(uint32_t off)
+@@ -288,6 +291,7 @@
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 	sweet_race_waits++;
+ 	sweet_race_wait_ns += ns;
++	sweet_race_last_ns = ns;
+ }
+ 
+ /*
+@@ -625,6 +629,8 @@
+ 	PE_parse_boot_argn("sweetfb_grid", &sweet_fb_grid, sizeof(sweet_fb_grid));
+ 	PE_parse_boot_argn("sweetfb_bigcpu", &sweet_fb_bigcpu, sizeof(sweet_fb_bigcpu));
+ 	PE_parse_boot_argn("sweetfb_hold", &sweet_fb_hold, sizeof(sweet_fb_hold));
++	PE_parse_boot_argn("sweetfb_maxdefer", &sweet_fb_maxdefer, sizeof(sweet_fb_maxdefer));
++	PE_parse_boot_argn("sweetfb_phase", &sweet_fb_phase, sizeof(sweet_fb_phase));
+ 	nanoseconds_to_absolutetime((uint64_t)SWEET_FB_VSYNC_US * 1000ULL, &sweet_fb_period_abs);
+ 	IOLog("SWEET FB: vsync %u Hz panel updates (sweetfb_hz %u), timer %s\n", 60 / fFlushTicks, hz,
+ 	    sweet_fb_grid ? "on a fixed grid (0138)" : "re-armed after each tick (sweetfb_grid=0)");
+@@ -663,6 +669,18 @@
+ 		sweet_fb_next_due = now;
+ 	}
+ 	sweet_fb_next_due += sweet_fb_period_abs;
++	/*
++	 * 0141: follow the panel. Each copy waits (0123) until the panel's write pointer is at the top of the frame;
++	 * that wait (~6 ms on average) is how far the tick is from the panel's frame start. Move the grid by most of
++	 * it, so the next ticks come when the panel is there and the copies stop waiting.
++	 */
++	if (sweet_fb_phase && sweet_race_last_ns > 1000000ULL) {
++		uint64_t shift = 0;
++		nanoseconds_to_absolutetime(sweet_race_last_ns - 500000ULL, &shift);
++		sweet_fb_next_due += shift;
++		sweet_fb_phase_shifts++;
++	}
++	sweet_race_last_ns = 0;
+ 	if (sweet_fb_next_due <= now) {
+ 		uint64_t missed = (now - sweet_fb_next_due) / sweet_fb_period_abs + 1;
+ 		sweet_fb_next_due += missed * sweet_fb_period_abs;
+@@ -678,8 +696,10 @@
+ 		absolutetime_to_nanoseconds(now - sweet_fb_rate_t0, &ns);
+ 		if (ns >= 10000000000ULL) {
+ 			uint64_t n = sweet_dg_present_n - sweet_fb_rate_p0;
+-			IOLog("SWEET FB: %llu presents in %llu ms = %llu.%llu per second (ticks skipped so far %llu)\n", n,
+-			    ns / 1000000, n * 1000000000ULL / ns, (n * 10000000000ULL / ns) % 10, sweet_fb_ticks_skipped);
++			IOLog("SWEET FB: %llu presents in %llu ms = %llu.%llu per second (ticks skipped so far %llu, phase shifts %llu, "
++			    "scan-line wait avg %llu us)\n", n, ns / 1000000, n * 1000000000ULL / ns, (n * 10000000000ULL / ns) % 10,
++			    sweet_fb_ticks_skipped, sweet_fb_phase_shifts,
++			    sweet_race_waits ? sweet_race_wait_ns / sweet_race_waits / 1000 : 0);
+ 			sweet_fb_rate_t0 = now;
+ 			sweet_fb_rate_p0 = sweet_dg_present_n;
+ 		}
+@@ -1045,10 +1065,11 @@
+ 					late = true;
+ 					if (sweet_fb_sync_timeouts++ < 5) {
+ 						IOLog("SWEET FB: GPU fence %u not done after %u ms, %s\n", nf, sweet_fb_sync_ms,
+-						    sweet_fb_defer_streak < 4 ? "keeping the last frame, trying again next tick" : "presenting anyway (4 tries)");
++						    sweet_fb_defer_streak < sweet_fb_maxdefer ? "keeping the last frame, trying again next tick" :
++						    "presenting anyway (sweetfb_maxdefer tries)");
+ 					}
+ 				}
+-				if (late && sweet_fb_defer_streak < 4) {
++				if (late && sweet_fb_defer_streak < sweet_fb_maxdefer) {
+ 					sweet_fb_defer_streak++;
+ 					if ((++sweet_fb_deferred_total % 50) == 1) {
+ 						IOLog("SWEET FB: %u frames held back for the GPU so far\n", sweet_fb_deferred_total);
