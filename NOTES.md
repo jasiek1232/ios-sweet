@@ -247,6 +247,22 @@
   sweet-gestalt.py's answers in the image's MobileGestalt cache (original beside it as .sweet-orig). An image that
   never booted has no cache (MG writes it at the first boot) - then sweet-gestalt.py haptics + reboot once.
 
+### Screen brightness (branch audio, started 2026-12-01)
+- **Panel (stock DT + ABL cmdline, observed):** CSOT NT37701 6.28" AMOLED, `msm_drm.dsi_display0=qcom,mdss_dsi_mot_csot_
+  nt37701_628_1080x2400_dsc_cmd_v1`, DSC, command mode (the "DSC *video* mode" line under Hardware facts is the old
+  sweet device). No backlight: brightness = DCS 0x51, 2 bytes big-endian (qcom,bklt-dcs-2bytes-enabled), 9..0xdba,
+  default 0x6dd, HS mode; 0xdbb..0xfff = high brightness (hbm-on command sends 51 0f ff). DSI0 = qcom,dsi-ctrl-hw-v2.4
+  at 0x5e94000 (+ INTF_1 0x5e6b800 for tear check / autorefresh, kernel 0123).
+- **Step 1 (written, not run):** phone/display/dsibl.c, `dsibl show | set N` over /dev/pmem: DCS long write through the
+  DSI command DMA in FIFO mode (Qualcomm dsi_ctrl_hw_cmn.c kickoff_fifo_command: TPG DMA FIFO, no memory buffer / SMMU),
+  waits for DSI_STATUS bit 2 (MDP busy) to clear first, polls INT_CTRL bit 0 (DMA done), then resets the FIFO and
+  restores TPG_CTRL / DMA_CTRL. Autorefresh is left running (guess: the controller holds the DMA until the frame is
+  through - Qualcomm's driver pauses autorefresh around commands; if the screen freezes, that is why).
+- **How iOS sets brightness here: unknown.** AppleCLCD (0046) logs every user-client selector >= 64 and the first use
+  of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
+  68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight
+  service that does not exist (IOK trace for backboardd).
+
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
   (no privilege drop: Darwin lacks setresgid), dash 0.5.12 (`ac_cv_func_strchrnul=no`: strchrnul is iOS 18.4+, weak-linked

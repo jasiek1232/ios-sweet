@@ -8,6 +8,7 @@ name: wifi
 #   netsvc   publishes an interface + lease to configd (default route, DNS); wland runs it for the WLAN utun
 #   nettest  DNS, TCP, then HTTPS, to check the connection end to end
 #   adspd    audio DSP bring-up (branch audio): PAS boot of the ADSP, GLINK + QRTR + pd-mapper, APR core state
+#   dsibl    screen brightness by hand (branch audio): DCS 0x51 to the panel through the DSI command FIFO
 #   runmigrator  one DataMigration plugin by hand (not Wi-Fi: tools/sweet-stock-apps.sh uses it for the stock apps)
 # Output: artifact "wifi-userland" (wifi-userland.tar.gz): bin/pmem, bin/wlprobe, bin/wland, bin/netsvc, bin/nettest. Install by hand over SSH:
 #   scp -O bin/* root@192.168.7.2:/private/var/local/bin/
@@ -68,6 +69,10 @@ jobs:
           "$IOS_CC" -O2 -Wall -Wextra -Wno-unused-parameter -I../wifi -DGLINK_HOST=2 -DGLINK_IPCC=3 \
             '-DPDMAPPER_JSN_DIR="/var/local/fw/adsp"' -o ../../out/bin/adspd adspd.c qi2c.c haptic.c \
             ../wifi/smem.c ../wifi/pmem.c ../wifi/glink.c ../wifi/link.c ../wifi/qmi.c ../wifi/pdmapper.c
+
+      - name: dsibl (screen brightness by hand: DCS 0x51 through the DSI command FIFO; branch audio)
+        run: |
+          "$IOS_CC" -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Iphone/wifi -o out/bin/dsibl phone/display/dsibl.c phone/wifi/pmem.c
 
       - name: SweetAudio.driver (the audio server's plug-in; iOS's speaker sound to adspd serve)
         run: |
