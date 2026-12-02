@@ -1,0 +1,98 @@
+miami: the framebuffer's vsync timer on a fixed 60 Hz grid (0138). The timer was re-armed 16.7 ms after each tick's
+present had finished (GPU wait + wait for the panel's scan line + the 10 MB copy, ~10-17 ms together), so the panel
+got a new frame every 27-34 ms: 30-37 per second (user: "30-40 fps"). Now each tick is due one period after the
+previous due time (IOTimerEventSource::wakeAtTime); ticks late by whole periods are skipped, not fired back to back.
+Logs "SWEET FB: N presents in T ms = R per second" every ~10 s and the vsync rate at start. Boot-arg sweetfb_grid=0:
+the old re-arm.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -60,6 +60,10 @@
+ extern "C" void sweet_v2_diag_print(void);
+ static uint64_t sweet_dg_vs_sent, sweet_dg_vs_nohandler, sweet_dg_vs_noport, sweet_dg_vs_err, sweet_dg_other_sent;
+ static uint64_t sweet_dg_swap_begin, sweet_dg_swap_end, sweet_dg_last_swap, sweet_dg_present_n, sweet_dg_present_max_ns, sweet_dg_present_total_ns;
++/* 0138: the vsync timer's grid (see sweet_fb_rearm) */
++static uint64_t sweet_fb_next_due, sweet_fb_period_abs, sweet_fb_ticks_skipped;
++static uint64_t sweet_fb_rate_t0, sweet_fb_rate_p0;
++static uint32_t sweet_fb_grid = 1;
+ static int sweet_dg_vs_lasterr;
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+@@ -612,6 +616,10 @@
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	PE_parse_boot_argn("sweetfb_grid", &sweet_fb_grid, sizeof(sweet_fb_grid));
++	nanoseconds_to_absolutetime((uint64_t)SWEET_FB_VSYNC_US * 1000ULL, &sweet_fb_period_abs);
++	IOLog("SWEET FB: vsync %u Hz panel updates (sweetfb_hz %u), timer %s\n", 60 / fFlushTicks, hz,
++	    sweet_fb_grid ? "on a fixed grid (0138)" : "re-armed after each tick (sweetfb_grid=0)");
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 	sweet_dpu_probe(fHeight);
+ 
+@@ -628,6 +636,48 @@
+ 	return true;
+ }
+ 
++/*
++ * 0138: the vsync timer on a fixed 60 Hz grid. It was re-armed with setTimeoutUS(16667) at the end of each tick,
++ * i.e. 16.7 ms after the present had finished, so a tick that waited for the GPU and the panel's scan line and copied
++ * the frame (together ~10-17 ms) made the period 27-34 ms: 30-37 frames per second however fast userland rendered
++ * (user: "30-40 fps"). Now each tick is due one period after the previous due time; a tick that is late by whole
++ * periods skips them instead of firing back to back. sweetfb_grid=0: the old re-arm.
++ */
++static void
++sweet_fb_rearm(IOTimerEventSource *t)
++{
++	if (!sweet_fb_grid || sweet_fb_period_abs == 0) {
++		t->setTimeoutUS(SWEET_FB_VSYNC_US);
++		return;
++	}
++	uint64_t now = mach_absolute_time();
++	if (sweet_fb_next_due == 0) {
++		sweet_fb_next_due = now;
++	}
++	sweet_fb_next_due += sweet_fb_period_abs;
++	if (sweet_fb_next_due <= now) {
++		uint64_t missed = (now - sweet_fb_next_due) / sweet_fb_period_abs + 1;
++		sweet_fb_next_due += missed * sweet_fb_period_abs;
++		sweet_fb_ticks_skipped += missed;
++	}
++	t->wakeAtTime(sweet_fb_next_due);
++	/* the rate the panel really gets, every ~10 s */
++	if (sweet_fb_rate_t0 == 0) {
++		sweet_fb_rate_t0 = now;
++		sweet_fb_rate_p0 = sweet_dg_present_n;
++	} else {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(now - sweet_fb_rate_t0, &ns);
++		if (ns >= 10000000000ULL) {
++			uint64_t n = sweet_dg_present_n - sweet_fb_rate_p0;
++			IOLog("SWEET FB: %llu presents in %llu ms = %llu.%llu per second (ticks skipped so far %llu)\n", n,
++			    ns / 1000000, n * 1000000000ULL / ns, (n * 10000000000ULL / ns) % 10, sweet_fb_ticks_skipped);
++			sweet_fb_rate_t0 = now;
++			sweet_fb_rate_p0 = sweet_dg_present_n;
++		}
++	}
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -680,7 +730,7 @@
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		sweet_fb_rearm(sender);
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+@@ -710,7 +760,7 @@
+ 		}
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	sweet_fb_rearm(sender);
+ }
+ 
+ void

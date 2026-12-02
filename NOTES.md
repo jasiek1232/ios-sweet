@@ -324,7 +324,18 @@
   IOMFBBrightnessLevel 0. The "brightness" key is the one that follows the slider. Open: brightness-nits 0 at start
   may flash the panel to its dimmest (ignore 0?); linear mapping (perceived curve may want tuning); no light sensor,
   so Auto-Brightness does nothing.
-- **How iOS sets brightness here: unknown (was).** AppleCLCD (0046) logs every user-client selector >= 64 and the first use
+- **How iOS sets brightness here: unknown (was).**
+
+### Frame rate (2026-12-02)
+- **User:** not 60 fps, more like 30-40 (what looked like tearing was the low rate).
+- **Cause found in the source (AppleCLCD::vsyncFired, 0046/0120/0123):** the vsync timer was re-armed with
+  setTimeoutUS(16667) at the END of each tick, after present() (GPU fence wait + 0123's wait for the panel's scan
+  line, avg ~5.5 ms in ios-log158 + the 10 MB copy, avg 2.6-8.8 ms) - so one frame every 16.7 + 10..17 ms =
+  27-34 ms -> 30-37 per second. Also: sweetfb_hz below 60 makes fFlushTicks > 1 (MIAMI.md's example cmdline has
+  sweetfb_hz=30 = every 2nd tick).
+- **0138 (written, chain 0135-0138 applies):** ticks on a fixed grid (wakeAtTime(previous due + 16.667 ms), late
+  ticks skip whole periods); logs "SWEET FB: N presents in T ms = R per second" every ~10 s and "vsync N Hz panel
+  updates (sweetfb_hz X)" at start. sweetfb_grid=0 = old behaviour. Build with sweetfb_hz=60 in the cmdline. AppleCLCD (0046) logs every user-client selector >= 64 and the first use
   of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
   68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight
   service that does not exist (IOK trace for backboardd).
