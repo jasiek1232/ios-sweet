@@ -335,7 +335,33 @@
   sweetfb_hz=30 = every 2nd tick).
 - **0138 (written, chain 0135-0138 applies):** ticks on a fixed grid (wakeAtTime(previous due + 16.667 ms), late
   ticks skip whole periods); logs "SWEET FB: N presents in T ms = R per second" every ~10 s and "vsync N Hz panel
-  updates (sweetfb_hz X)" at start. sweetfb_grid=0 = old behaviour. Build with sweetfb_hz=60 in the cmdline. AppleCLCD (0046) logs every user-client selector >= 64 and the first use
+  updates (sweetfb_hz X)" at start. sweetfb_grid=0 = old behaviour. Build with sweetfb_hz=60 in the cmdline.
+- **0138 run (ios-log176, 2026-12-02), observed:** cmdline already had sweetfb_hz=60 (cpus=8, sweetgpumhz=840, ...).
+  Felt the same. Panel rate 17-23 presents/s while swiping (0-0.3 idle); ticks skipped 15/s; per present: GPU fence
+  wait avg 6.5-12 ms (max 24-44), wait for the panel scan line avg 5.6-6.5 ms, copy avg 2.6-2.8 ms -> 15-21 ms per
+  present, over the 16.7 ms tick. Guess: the in-line GPU wait is the biggest part (the GPU is still drawing the frame
+  when the tick comes); next: sweetfbsyncms=2 (wait <= 2 ms, else show it on the next tick - 0120's defer) to see
+  how many frames backboardd really swaps and whether presents reach ~60.
+- **sweetfbsyncms=2 run (ios-log177, 2026-12-02), observed:** GPU wait per present now avg 74-155 us (max ~1.7 ms),
+  frames held back 50 per ~5 s, scan-line wait ~5.8 ms, copy ~2.7 ms. **backboardd swaps only ~20-23 frames/s while
+  swiping** (fb diag: swaps 72->184->297 per 300 vsyncs = 5 s; 355->453). User: maybe better, feels the same. So the
+  display path is no longer the limit: frames are produced at ~20/s. Earlier logs (0135 boot): little cluster at
+  288 MHz (asked 300) with 6-58 % load, big cluster 691 MHz with 0-5 % load while the UI ran. Guess: backboardd's
+  render work (CA -> SweetMetal2/m2v -> GPU) is CPU-bound on slow clocks and/or little cores. Next: same kernel with
+  sweetcpufreq=2 (all clusters at max) to see whether swaps/s go up.
+- **sweetcpufreq=2 run (ios-log178, 2026-12-02), observed:** little 1708 / big 2054 MHz the whole time; still
+  ~17-25 swaps/s while swiping (97->187->313->398, 472->575->690 per 5 s), user: "still same". Little cluster load
+  76-100 % in the busiest 5 s windows, big 0-56 % (mostly 0-15). So clock speed is not the limit. Next: a spindump
+  of backboardd while swiping, to see what its render loop waits on.
+- **Spindump while swiping (bb-swipe.txt, 2026-12-02 22:47, fps2 image), observed:** backboardd
+  `com.apple.coreanimation.display.primary` cpu time 9.038 s of 10.02 s (render-server 1.389 s, m2v queue-wait 0.654 s).
+  Its samples by leaf library: SweetMetal2 43 %, kernel 17 %, QuartzCore 16 %, malloc 8 %, libsystem_platform 6 %,
+  libvulkan_freedreno 6 %. GPU v2 diag: WaitFence 4549 calls, 889 over 5 ms; backboardd jobs 1540, GPU time 9623 ms
+  (avg 6.2 ms), execution mostly 5-20 ms. So: one CPU-bound thread (the CA compositor, mostly in metal2vulkan) on an
+  A55 - ADT = one SMP cluster (mkadt.py cluster-type 0), big cores nearly idle.
+- **0139 (written, chain 0135-0139 applies):** SwapEnd from backboardd binds the calling thread (the compositor) to
+  CPU sweetfb_bigcpu (default 7, an A78; 0 = off) with thread_bind. Guess: ~2-3x faster per frame on an A78 at
+  2 GHz. Longer term: an AMP ADT (E = cpu0-5, P = cpu6-7) so XNU places all UI threads itself - not tried. AppleCLCD (0046) logs every user-client selector >= 64 and the first use
   of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
   68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight
   service that does not exist (IOK trace for backboardd).
