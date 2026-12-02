@@ -258,7 +258,28 @@
   waits for DSI_STATUS bit 2 (MDP busy) to clear first, polls INT_CTRL bit 0 (DMA done), then resets the FIFO and
   restores TPG_CTRL / DMA_CTRL. Autorefresh is left running (guess: the controller holds the DMA until the frame is
   through - Qualcomm's driver pauses autorefresh around commands; if the screen freezes, that is why).
-- **How iOS sets brightness here: unknown.** AppleCLCD (0046) logs every user-client selector >= 64 and the first use
+- **Step 1 run (2026-12-02): WORKS.** `dsibl set 400 / 3000 / 1757 / 10 / 9`: every one "sent" (DMA done), the
+  panel's brightness changes (user: "this time it did work"), no freeze or garbage with autorefresh left running.
+  Registers: dsi0 ctrl 0x1f5, status 0x5 (bit 2 busy most of the time; idle window found), fifo 0x1210, dma_ctrl
+  0x14000000, mdp_ctrl 0x00100008, int_ctrl 0x500, tpg 0; INTF_1 autorefresh 0x80000001 (on, every frame), tear
+  line 0..0x960 (2400) moving.
+- **iOS side, log ios-log158 (2026-12-02), observed:** the brightness slider (Control Center, Settings) cannot be
+  moved at all. AppleCLCD: backboardd uses only sel 79 (GetBlock, in 2/0 out 0/40) besides swaps and RequestPowerChange;
+  no 50/66/68 while trying the slider. Guess: CoreBrightness finds no brightness-capable display/backlight service and
+  disables the slider.
+- **ios-log158 IOKit trace (observed):** backboardd `matching {IOPropertyMatch {backlight-control true}} -> 0 found`,
+  SpringBoard the same (-> none) and `IONameMatch als -> none`. That is the missing piece: no service with
+  "backlight-control".
+- **Kernel 0135 (written 2026-12-02, not compiled locally - no xnu build tree here; reverse-applies on the 0000-0133
+  tree + 0134):** AppleCLCD gets "backlight-control" = true and "IODisplayParameters" {brightness {min 0, max 65536,
+  value}}; setProperties logs what is set ("SWEET BL: <proc> setProperties #N <xml>", first 60 then every 200th) and
+  a number under "brightness" (directly or IODisplayParameters/brightness/value) goes to the panel as DCS 0x51,
+  linear 0..65536 -> 9..3514, through DSI0's command FIFO (same sequence as dsibl). IOMFB selectors 50/66/67/68/84 are
+  logged with their scalar arguments (first 40 each). sweetbl=0 = nothing sent. Guess: CoreBrightness sets the
+  brightness as a property on the backlight-control service; if it uses an IOMFB selector instead, the log shows it.
+- **Every new kernel gets a fresh boot image** (user, 2026-12-02): mkadt -> mkpayload -> build-miami.sh -> mkshimboot,
+  as MIAMI.md; no kernel swapping into an old image (tools/sweet-rekernel.py written and removed the same day).
+- **How iOS sets brightness here: unknown (was).** AppleCLCD (0046) logs every user-client selector >= 64 and the first use
   of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
   68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight
   service that does not exist (IOK trace for backboardd).
