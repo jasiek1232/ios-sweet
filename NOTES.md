@@ -361,7 +361,30 @@
   A55 - ADT = one SMP cluster (mkadt.py cluster-type 0), big cores nearly idle.
 - **0139 (written, chain 0135-0139 applies):** SwapEnd from backboardd binds the calling thread (the compositor) to
   CPU sweetfb_bigcpu (default 7, an A78; 0 = off) with thread_bind. Guess: ~2-3x faster per frame on an A78 at
-  2 GHz. Longer term: an AMP ADT (E = cpu0-5, P = cpu6-7) so XNU places all UI threads itself - not tried. AppleCLCD (0046) logs every user-client selector >= 64 and the first use
+  2 GHz. Longer term: an AMP ADT (E = cpu0-5, P = cpu6-7) so XNU places all UI threads itself - not tried.
+- **0139 run (ios-log180, sweetfbsyncms=2), observed:** "bound to cpu" worked; while swiping backboardd swaps
+  39 / 57 / 51 per s (was 17-25), presents 48.5/s, big cluster 2054 MHz at 69-91 % load. User: feels worse - touch
+  a bit delayed, screen sometimes black for ~0.1 s, sometimes artifacts. GPU: WaitFence 9415 calls, 1662 over 5 ms;
+  jobs ahead when queued 3: 109, 4+: 200.
+- **0139 + sweetfbsyncms=12 (ios-log181), observed:** presents 43.6-44.3/s while swiping; flicker "much rarer" but
+  still there; backboardd GPU time 5722 -> 14172 ms over 20 s (~42 % of the GPU), ~45 jobs/s, execution mostly
+  5-20 ms with 94-106 jobs at 20-40 ms; jobs ahead 3: 86, 4+: 131 (queue builds up in bursts).
+- **Guesses for flicker/artifacts and the touch delay (not verified):** (1) CA reuses a surface while AppleCLCD still
+  has it pending or is copying it: SweetSurface ignores IOSurface use counts (trapUseCount is a no-op) and the
+  shared state page only has the seed, so IOSurfaceIsInUse is probably always false - with CA now 2-3 frames ahead
+  that overlap became possible; (2) after 4 deferred ticks present() shows an unfinished frame (black); (3) up to 4+
+  frames queued ahead on the GPU = added latency. Next: IOSurface.framework (ipsw dyld extract) to see how
+  IOSurfaceIsInUse reads the use count, then keep pending/displayed surfaces "in use" from the kernel.
+- **IOSurface.framework disassembly (Jan's shared cache, 2026-12-02; binary not in git):** IOSurfaceIsInUse ->
+  IOSurfaceClientIsInUse: `ldr x8,[client,#0x70]; ldr x8,[x8,#0x18]; cmp x8,#0` - client+0x70 is the shared state
+  page from the lock result (+8), +0x18 = two u32 global use counts (category 0, 1; IsInUseForCategory picks the
+  half). IncrementUseCountForCategory: local count at client+0x8 (two u32), on 0 -> 1 user-client trap 0
+  (connect, 0, id = client+0x80, category); Decrement: trap 1 on 1 -> 0. SweetSurface's traps were no-ops
+  (trapUseCount returned success for both), so IsInUse was always false.
+- **0140 (written, chain 0135-0140 applies):** traps 0/1 count per client on SweetSurfaceRef.use[2] and into the
+  state page +0x18/+0x1c (dropped when the ref is freed); AppleCLCD holds category 0 on each surface of a SwapEnd
+  until that frame has been copied (or replaced by a newer swap; a deferred frame keeps its holds).
+  sweetfb_hold=0 = no holds. AppleCLCD (0046) logs every user-client selector >= 64 and the first use
   of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
   68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight
   service that does not exist (IOK trace for backboardd).
