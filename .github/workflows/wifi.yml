@@ -70,7 +70,7 @@ jobs:
             '-DPDMAPPER_JSN_DIR="/var/local/fw/adsp"' -o ../../out/bin/adspd adspd.c qi2c.c haptic.c \
             ../wifi/smem.c ../wifi/pmem.c ../wifi/glink.c ../wifi/link.c ../wifi/qmi.c ../wifi/pdmapper.c
 
-      - name: dsibl (screen brightness by hand: DCS 0x51 through the DSI command FIFO; branch audio)
+      - name: dsibl (screen brightness by hand, DCS 0x51 through the DSI command FIFO; branch audio)
         run: |
           "$IOS_CC" -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Iphone/wifi -o out/bin/dsibl phone/display/dsibl.c phone/wifi/pmem.c
 
