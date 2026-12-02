@@ -315,6 +315,15 @@
   backlight-control + IODisplayParameters; AppleCLCD itself no longer has them. setProperties of both ->
   sweet_bl_set: brightness-nits -> DCS 0x51 linear 0..500 nits (SWEET_BL_NITS_MAX, guess) -> 9..3514; logs every
   set. sweetbl_ctl=0: no AppleARMBacklight.
+- **🎉 BRIGHTNESS WORKS (0137, miami-boot-bright3.img, ios-log175, 2026-12-02 20:40), observed:** no lag, `EDR -`
+  lines 0; the slider moves and changes the panel (user: "it works it even changes the brightness"). backboardd sets
+  on AppleARMBacklight: CompensationTweak {cap 0x20000, scaler 0x10000}; then {FadePeriod, brightness,
+  backlight-level} with brightness 0..0x10000 (the fades come as many small steps, e.g. 0xf6ff, 0xe5ee ... 0xa75a,
+  each one DCS sent "ok"); brightness-nits-cap 0x10000; brightness-nits 0 once at start (-> panel 9 for a moment);
+  DisplayBrightnessSliderPosition; DisplayBrightness {NitsPhysical, Brightness, Nits}; on AppleCLCD
+  IOMFBBrightnessLevel 0. The "brightness" key is the one that follows the slider. Open: brightness-nits 0 at start
+  may flash the panel to its dimmest (ignore 0?); linear mapping (perceived curve may want tuning); no light sensor,
+  so Auto-Brightness does nothing.
 - **How iOS sets brightness here: unknown (was).** AppleCLCD (0046) logs every user-client selector >= 64 and the first use
   of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
   68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight
