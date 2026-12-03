@@ -489,6 +489,35 @@
   attachment + raster order, linear frame, unordered pipelines, shader fetch blending - each with 0/1/4/16
   full-screen blended draws, untraced. m2vtest.yml now builds this vktest too (from a metal run's artifacts). Also to
   try: TU_FETCH_GMEM_MIN_DRAWS in mtl2-env (small fetch passes in sysmem).
+- **vktest SHAPE bench (observed, 1125x2436 B8G8R8A8, best ms for 0/1/4/16 full-screen blended draws):**
+  plain load+store optimal 0.17 / 0.58 / 2.71 / 7.16; + second cleared attachment 0.54 / 1.38 / 4.56 / 14.07;
+  + input attachment & raster order 0.26 / 1.15 / 2.47 / 7.42; frame linear 0.26 / 2.37 / 9.21 / 8.92;
+  backboardd shape (linear + second + order) 0.38 / 3.48 / 6.02 / 15.97; same, pipelines unordered 15.84; shader
+  fetch blending 16.66; one attachment + fetch blending 0.56 / 1.83 / 4.33 / 14.16. TU_FETCH_GMEM_MIN_DRAWS=100
+  (fetch passes in sysmem): same at 16 draws, worse at 4 (backboardd shape 10.5). So: raster order costs ~nothing;
+  the second cleared attachment doubles per-draw cost; shader fetch blending doubles it too; linear frame hurts at
+  low draw counts. backboardd's rp1 dr85-94 frames (~15 ms) match the backboardd shape at 16 full-screen draws.
+- **TU_FETCH_GMEM_MIN_DRAWS=8 in mtl2-env (ios-log196, observed):** 48.0 / 35.7 / 54.0 per s, backboardd 1352 jobs
+  14215 ms; no clear gain (ctc up to 300 ms in a backed-up queue).
+- **metal.yml (written, checked offline, not built):** "Pass-shape log / discarded-attachment drop" step:
+  SWEET_M2V_PASSLOG=N prints N lines "M2V PASS layout ..." (each colour attachment's format, load/store,
+  memoryless) and "M2V PASS pipeline ..." (each pipeline's own colour attachments with write mask/blend, and which
+  colours it fetches) for passes/pipelines with 2+ colours; SWEET_M2V_DROP_DISCARDED=1 leaves out of the pass a
+  colour attachment past the first that is memoryless or not loaded and not stored.
+- **Frame-rate work PAUSED 2026-12-03 (Jan: "let's leave it for now"), state for whoever picks it up:**
+  - Everyday image miami-boot-fps7.img (kernel 0141, sweetfb_hz=60 sweetfbsyncms=2 sweetthermal=2): display path
+    ~3 ms a frame, swipes ~45-55 presents/s. Phone plug-in = the step-6 build (fetch-only ordering, XR load pass on);
+    everyday /private/var/local/mtl2-env: SWEET_M2V_MESSAGES=/dev/console, SWEET_M2V_ORDER_ALL=1 (upstream ordering,
+    no artifacts). Backups on the phone: /private/var/local/metal2/SweetMetal2.bundle.before-xr / .before-order,
+    /private/var/local/bin/vktest.before-shape.
+  - Measured limit: GPU time per Core Animation frame, ~0.15 ms a draw, matching vktest's "backboardd shape".
+    Biggest lever found: the second colour attachment (cleared, not stored) in backboardd's passes doubles the cost
+    of every draw (bench 7.2 -> 14.1 ms for 16 full-screen draws). Next step ready but not built: fps-step8's
+    SWEET_M2V_PASSLOG (what that attachment is, which pipelines touch it) and SWEET_M2V_DROP_DISCARDED (leave it out).
+  - Ruled out by measurement: thermal throttling, DDR clock (2092 MHz ok), XR load pass, raster-order serialization
+    (~15%), forced GMEM, forced sysmem, Reduce Transparency/Motion, TU_FETCH_GMEM_MIN_DRAWS.
+  - Other levers not tried: render below 1125x2436 (IOMobileGraphicsFamily canvas prefs, see the IOMFB notes),
+    GPU at 900 MHz if the speed bin allows (0121 table), the per-command-buffer IOSurface dcache flush (~0.5 ms CPU).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89

@@ -305,6 +305,133 @@ jobs:
           PY
           grep -n -B2 -A10 "ios-sweet: only a pipeline that fetches" crates/metal2vulkan-runtime/src/pipeline/graphics.rs
 
+      - name: Pass-shape log (SWEET_M2V_PASSLOG=N) and discarded-attachment drop (SWEET_M2V_DROP_DISCARDED=1)
+        run: |
+          # u_trace (ios-log195): backboardd's full-screen passes have a second colour attachment, cleared and not stored;
+          # vktest's shape bench: such an attachment doubles the cost of every full-screen draw on Turnip (16 draws 7.2 ->
+          # 14.1 ms). The log shows what it is (format, load/store, memoryless) and which pipelines write or fetch it; the
+          # drop leaves it out of the pass to measure the gain (draws that read it then fail). Both off by default.
+          cd flame/work/metal2vulkan
+          python3 - <<'PY'
+          # ios-sweet: log the shape of backboardd's passes and pipelines (SWEET_M2V_PASSLOG=N lines to /dev/console), and
+          # optionally drop colour attachments a pass clears and throws away (SWEET_M2V_DROP_DISCARDED=1)
+          p = 'crates/metal2vulkan-runtime/src/render_pass.rs'
+          s = open(p).read()
+          helpers = '''
+          /// ios-sweet: up to SWEET_M2V_PASSLOG lines of pass/pipeline shapes on /dev/console ("M2V PASS ...").
+          pub(crate) fn sweet_passlog_take() -> bool {
+              use std::sync::atomic::{AtomicU32, Ordering};
+              static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+              static USED: AtomicU32 = AtomicU32::new(0);
+              let limit = *LIMIT.get_or_init(|| {
+                  std::env::var("SWEET_M2V_PASSLOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+              });
+              limit > 0 && USED.fetch_add(1, Ordering::Relaxed) < limit
+          }
+
+          /// ios-sweet: one line on /dev/console.
+          pub(crate) fn sweet_console(line: &str) {
+              use std::io::Write;
+              if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/dev/console") {
+                  let _ = writeln!(f, "M2V PASS {line}");
+              }
+          }
+
+          /// ios-sweet: SWEET_M2V_DROP_DISCARDED=1 leaves out of the pass a colour attachment past the first that is
+          /// memoryless, or neither loaded nor stored (load Clear/DontCare, store DontCare) and not resolved. On Turnip such an
+          /// attachment still takes GMEM: vktest's shape bench measured a second cleared attachment doubling the cost of every
+          /// full-screen draw (16 draws 7.2 -> 14.1 ms). A draw that writes it then writes nowhere, one that reads it fails.
+          fn sweet_drop_discarded() -> bool {
+              static DROP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+              *DROP.get_or_init(|| std::env::var_os("SWEET_M2V_DROP_DISCARDED").is_some_and(|v| v == "1"))
+          }
+
+          /// What a pass of `descriptor` on `device` renders into, checked (the module docs).
+          '''
+          a = "\n/// What a pass of `descriptor` on `device` renders into, checked (the module docs).\n"
+          assert s.count(a) == 1, 'layout doc'
+          s = s.replace(a, helpers)
+          a = """        extents.push((target.extent, target.samples));
+                  colors.push(Some(ColorTarget {
+                      target,
+                      load: color.load_action,"""
+          assert s.count(a) == 1, 'colors.push'
+          s = s.replace(a, """        if index > 0
+                      && sweet_drop_discarded()
+                      && color.resolve_texture.is_none()
+                      && stand_in.is_none()
+                      && (memoryless
+                          || (color.load_action != LoadAction::Load && color.store_action == StoreAction::DontCare))
+                  {
+                      if sweet_passlog_take() {
+                          sweet_console(&format!(
+                              "dropped color{index} {:?} load {:?} store {:?} memoryless {memoryless} {}x{}",
+                              texture.pixel_format(),
+                              color.load_action,
+                              color.store_action,
+                              target.extent[0],
+                              target.extent[1]
+                          ));
+                      }
+                      colors.push(None);
+                      continue;
+                  }
+          """ + a)
+          a = """    while colors.last().is_some_and(Option::is_none) {
+                  colors.pop();
+              }
+          """
+          assert s.count(a) == 1, 'pop'
+          s = s.replace(a, a + """    if colors.len() >= 2 && sweet_passlog_take() {
+                  let parts: Vec<String> = colors
+                      .iter()
+                      .enumerate()
+                      .map(|(i, c)| match c {
+                          Some(c) => format!(
+                              "c{i} {:?} {:?}/{:?} memoryless {} vk {:?} {}x{}",
+                              c.target.texture.pixel_format(),
+                              c.load,
+                              c.store,
+                              c.memoryless,
+                              c.target.format,
+                              c.target.extent[0],
+                              c.target.extent[1]
+                          ),
+                          None => format!("c{i} none"),
+                      })
+                      .collect();
+                  sweet_console(&format!("layout {}", parts.join(" | ")));
+              }
+          """)
+          open(p, 'w').write(s)
+
+          p = 'crates/metal2vulkan-runtime/src/pipeline/graphics.rs'
+          s = open(p).read()
+          a = "        let subpass_colors = key.pass.subpass_colors();\n"
+          assert s.count(a) == 1, 'subpass_colors'
+          s = s.replace(a, a + """        if subpass_colors >= 2 && crate::render_pass::sweet_passlog_take() {
+                      let own: Vec<String> = graphics
+                          .color_attachments
+                          .iter()
+                          .map(|c| match c {
+                              Some(c) => format!("{:?}/{:#x}/{}", c.format, c.write_mask.as_raw(), c.blend.is_some()),
+                              None => "-".to_string(),
+                          })
+                          .collect();
+                      let fetched: Vec<u32> = graphics.input_attachments.iter().map(|i| i.color_index).collect();
+                      crate::render_pass::sweet_console(&format!(
+                          "pipeline subpass colors {subpass_colors}, own [{}], fetches {:?}",
+                          own.join(" "),
+                          fetched
+                      ));
+                  }
+          """)
+          open(p, 'w').write(s)
+          print('render_pass.rs / pipeline/graphics.rs: SWEET_M2V_PASSLOG, SWEET_M2V_DROP_DISCARDED')
+          PY
+          grep -n "fn sweet_passlog_take\|fn sweet_drop_discarded\|sweet_drop_discarded()" crates/metal2vulkan-runtime/src/render_pass.rs
+          grep -n "sweet_passlog_take" crates/metal2vulkan-runtime/src/pipeline/graphics.rs
+
       - name: Build the bridge for iOS 16
         run: |
           cd flame
