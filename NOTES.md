@@ -396,6 +396,32 @@
   of the others ("SWEET FB: <proc> sel N"); candidates 50 SetBrightnessCorrection, 66 SPLCSetBrightness,
   68 SetParameter (backboardd already calls 68 and 55 at boot), or a property set on the framebuffer / a backlight
   service that does not exist (IOK trace for backboardd).
+- **0141 run (ios-log184, miami-boot-fps7.img, sweetfbsyncms=2), observed:** phase alignment works - scan-line wait
+  avg 0.5 ms (was ~6), present avg 2.9 ms (was ~12.3), 20-44 phase shifts. Presents while swiping 53.1 -> 49.4 -> 43.7
+  per s over 30 s; GPU jobs avg 4.3 -> 6.4 ms (5-10 ms: 628, 10-20 ms: 373, 20-40 ms: 27); jobs ahead 4+: 66; v2
+  buffers alive 428 -> 1183 (then flat), pool 85 MB. Display path no longer the limit; GPU time per frame is. The
+  falling rate is unexplained: heat (0129 GPU throttle) or growing work per frame - guess, not checked. Next: THERMAL
+  lines of the same log; M2V_DIAG telemetry (render passes / draws / pixels per command buffer, bridge degrade notices).
+- **Not heat (ios-log184 THERMAL, observed):** GPU 840 MHz the whole time, GPU 43-52 C, no throttle; per-process GPU
+  time: backboardd 13259 ms for 3977 jobs, everything else ~0.
+- **M2V telemetry (ios-log185, M2V_DIAG files set by hand over SSH, observed):** per backboardd command buffer (K rows):
+  rp1 dr6-87 kpx2676 (one full-screen pass), rp6 dr108 kpx5416, rp11 dr100-127 kpx8109-10291 (home-screen swipe, app
+  switcher, app open/close - Jan: the worst stutters are exactly there). ctc (commit to callback) ~18-22 ms in steady
+  swipes, 30-77 ms and up to ~200 ms when the GPU queue backs up; "G commit-to-complete" mean 23-25 ms, max 448 ms.
+  "J surface cache" = sys_dcache_flush of each IOSurface a command buffer uses (whole alloc, ~9.5 MB): ~0.5 ms CPU
+  per command buffer, max 310 ms. Degrade notice: "a render pass that loads color 0, BGR10XR and draws: the pass
+  rewrites every 32x32 tile of its render area" (unused-bits load pass, metal2vulkan-runtime
+  render/unused_bits_load.rs).
+- **Source reading (metal2vulkan 720ef1ce, not measured on the phone):** BGR10_XR is held as R32_UINT. For every pass
+  that loads such an attachment and draws, the runtime copies the region to a scratch buffer, runs a dispatch that
+  makes the unused bits canonical, copies it back, and (render/capture.rs) replays the pass's draws vertex-only to
+  bin a tile mask - all to match Metal's tile rule bit for bit. For backboardd's full-screen frame that is ~60 MB of
+  copies per pass. Guess: this is most of the 5-20 ms per frame.
+- **metal.yml step (written, not built):** "Extended-range load pass off unless SWEET_M2V_XR_EXACT=1" - record /
+  record_frames return early and consumes_capture is false unless the env var is 1 (mtl2-env can set it for an A/B).
+  Checked offline: the step applies to 720ef1ce and `cargo check -p metal2vulkan-runtime` passes (host, rustc 1.97
+  with --ignore-rust-version). Install: only SweetMetal2.bundle changes (scp to /System/Library/Extensions, old copy
+  kept as /private/var/local/metal2/SweetMetal2.bundle.before-xr). Runtime sources change -> new m2v-cache build.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
