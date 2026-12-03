@@ -1,6 +1,7 @@
 /*
  * vktest: Turnip (libvulkan_freedreno.dylib, darwin backend) on the A640 through SweetAccelerator v2.
- *   vktest [LIB]      (default /var/local/lib/libvulkan_freedreno.dylib)
+ *   vktest [LIB]          (default /var/local/lib/libvulkan_freedreno.dylib)
+ *   vktest LIB shapes     only the backboardd pass-shape bench (SHAPE lines)
  * Steps, each checked: device info, a buffer fill + copy, a compute shader compiled on the phone,
  * a triangle rendered into a 256x256 RGBA8 image and read back. Prints PASS/FAIL per step.
  */
@@ -11,7 +12,7 @@
 #include <time.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
-#include "shaders.h"	/* fill_comp, tri_vert, tri_frag, quad_vert, quad_frag: SPIR-V words (build.sh) */
+#include "shaders.h"	/* fill_comp, tri_vert, tri_frag, quad_vert, quad_frag, fetch_frag: SPIR-V words (build.sh) */
 
 static PFN_vkGetInstanceProcAddr gipa;
 static PFN_vkGetDeviceProcAddr gdpa;
@@ -30,6 +31,7 @@ static double now_ms(void)
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { printf("FAIL %s -> %d (line %d)\n", #x, r_, __LINE__); exit(1); } } while (0)
 
 static VkPhysicalDeviceMemoryProperties memprops;
+static int have_rorder;	/* VK_EXT/ARM_rasterization_order_attachment_access enabled */
 
 static uint32_t memtype(uint32_t bits, VkMemoryPropertyFlags want)
 {
@@ -491,6 +493,193 @@ static void test_fullscreen(uint32_t W, uint32_t H)
 	}
 }
 
+/*
+ * backboardd's passes as Turnip's u_trace shows them (ios-log195): 1125x2436, two B8G8R8A8 colour attachments - the
+ * frame (linear, no UBWC, loaded and stored) and a second one cleared and never stored - 44 bins of 288x224, every
+ * colour attachment also an input attachment with rasterization-order access (metal2vulkan's framebuffer fetch on
+ * Turnip). Each shape adds one of those to a plain pass, with 0/1/4/16 full-screen blended draws, so the cost of each
+ * shows apart from Core Animation's shaders.
+ */
+#define SH_T 1	/* second colour attachment: cleared, not stored */
+#define SH_I 2	/* colour attachments also input attachments, rasterization-order subpass, GENERAL */
+#define SH_O 4	/* pipelines carry the rasterization-order flag (with SH_I) */
+#define SH_F 8	/* the fragment shader blends by reading the attachment (fetch.frag) */
+#define SH_L 16	/* the frame image is linear (like the IOSurface: no UBWC) */
+
+static VkPipeline mkpipe_rp(const uint32_t *fs, size_t fsz, VkPipelineLayout pl, VkRenderPass rp, int ncol, int blend, int order)
+{
+	DFN(vkCreateGraphicsPipelines);
+	VkPipelineShaderStageCreateInfo st[2] = {
+		{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+		  .module = module(quad_vert, sizeof(quad_vert)), .pName = "main" },
+		{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+		  .module = module(fs, fsz), .pName = "main" },
+	};
+	VkPipelineVertexInputStateCreateInfo vin = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+	VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+		.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+	VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
+		.scissorCount = 1 };
+	VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+		.polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1 };
+	VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+		.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+	VkPipelineColorBlendAttachmentState cba[2] = {
+		{ .blendEnable = blend ? VK_TRUE : VK_FALSE, .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+		  .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .colorBlendOp = VK_BLEND_OP_ADD,
+		  .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+		  .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = 0xf },
+		{ .colorWriteMask = 0 },
+	};
+	VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+		.flags = order ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT : 0,
+		.attachmentCount = ncol, .pAttachments = cba };
+	VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2,
+		.pDynamicStates = dyn };
+	VkGraphicsPipelineCreateInfo gpi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+		.stageCount = 2, .pStages = st, .pVertexInputState = &vin, .pInputAssemblyState = &ia, .pViewportState = &vp,
+		.pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &ds, .layout = pl,
+		.renderPass = rp, .subpass = 0 };
+	VkPipeline p;
+	CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpi, NULL, &p));
+	return p;
+}
+
+static VkImage mkimg_fmt(uint32_t W, uint32_t H, VkImageTiling tiling, VkImageUsageFlags usage, VkImageView *view)
+{
+	DFN(vkCreateImage); DFN(vkGetImageMemoryRequirements); DFN(vkAllocateMemory); DFN(vkBindImageMemory);
+	DFN(vkCreateImageView);
+	VkImageCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+		.format = VK_FORMAT_B8G8R8A8_UNORM, .extent = { W, H, 1 }, .mipLevels = 1, .arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT, .tiling = tiling, .usage = usage };
+	VkImage img;
+	CHECK(vkCreateImage(dev, &ii, NULL, &img));
+	VkMemoryRequirements mr;
+	vkGetImageMemoryRequirements(dev, img, &mr);
+	VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+		.memoryTypeIndex = memtype(mr.memoryTypeBits, 0) };
+	VkDeviceMemory im;
+	CHECK(vkAllocateMemory(dev, &ai, NULL, &im));
+	CHECK(vkBindImageMemory(dev, img, im, 0));
+	VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+		.format = VK_FORMAT_B8G8R8A8_UNORM, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+	CHECK(vkCreateImageView(dev, &vi, NULL, view));
+	return img;
+}
+
+static void test_shape(uint32_t W, uint32_t H, const char *name, int sh)
+{
+	DFN(vkCreateRenderPass); DFN(vkCreateFramebuffer); DFN(vkCreateDescriptorSetLayout); DFN(vkCreateDescriptorPool);
+	DFN(vkAllocateDescriptorSets); DFN(vkUpdateDescriptorSets); DFN(vkCreatePipelineLayout); DFN(vkCmdPipelineBarrier);
+	DFN(vkCmdBeginRenderPass); DFN(vkCmdEndRenderPass); DFN(vkCmdBindPipeline); DFN(vkCmdDraw); DFN(vkCmdSetViewport);
+	DFN(vkCmdSetScissor); DFN(vkCmdBindDescriptorSets);
+	if ((sh & (SH_I | SH_O | SH_F)) && !have_rorder) {
+		printf("SHAPE %-34s skipped: no rasterization-order attachment access\n", name);
+		return;
+	}
+	int ncol = sh & SH_T ? 2 : 1, in = !!(sh & SH_I);
+	VkImageLayout lay = in ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	VkImageUsageFlags use = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+	VkImageView views[2];
+	VkImage imgs[2];
+	imgs[0] = mkimg_fmt(W, H, sh & SH_L ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL, use, &views[0]);
+	if (ncol > 1)
+		imgs[1] = mkimg_fmt(W, H, VK_IMAGE_TILING_OPTIMAL, use, &views[1]);
+	VkAttachmentDescription ad[2] = {
+		{ .format = VK_FORMAT_B8G8R8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+		  .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+		  .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = lay, .finalLayout = lay },
+		{ .format = VK_FORMAT_B8G8R8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+		  .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+		  .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = lay },
+	};
+	VkAttachmentReference ref[2] = { { 0, lay }, { 1, lay } };
+	VkSubpassDescription sd = { .flags = in ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0,
+		.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .inputAttachmentCount = in ? ncol : 0, .pInputAttachments = ref,
+		.colorAttachmentCount = ncol, .pColorAttachments = ref };
+	VkRenderPassCreateInfo rpi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = ncol, .pAttachments = ad,
+		.subpassCount = 1, .pSubpasses = &sd };
+	VkRenderPass rp;
+	CHECK(vkCreateRenderPass(dev, &rpi, NULL, &rp));
+	VkFramebufferCreateInfo fbi = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = ncol,
+		.pAttachments = views, .width = W, .height = H, .layers = 1 };
+	VkFramebuffer fb;
+	CHECK(vkCreateFramebuffer(dev, &fbi, NULL, &fb));
+	VkDescriptorSetLayoutBinding bnd = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+		.descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
+	VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1,
+		.pBindings = &bnd };
+	VkDescriptorSetLayout dsl;
+	CHECK(vkCreateDescriptorSetLayout(dev, &dli, NULL, &dsl));
+	VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl };
+	VkPipelineLayout pl;
+	CHECK(vkCreatePipelineLayout(dev, &pli, NULL, &pl));
+	VkDescriptorSet dset = VK_NULL_HANDLE;
+	if (sh & SH_F) {
+		VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1 };
+		VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1,
+			.pPoolSizes = &dps };
+		VkDescriptorPool dpool;
+		CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dpool));
+		VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool,
+			.descriptorSetCount = 1, .pSetLayouts = &dsl };
+		CHECK(vkAllocateDescriptorSets(dev, &dai, &dset));
+		VkDescriptorImageInfo dii = { .imageView = views[0], .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+		VkWriteDescriptorSet wds = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset, .dstBinding = 0,
+			.descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &dii };
+		vkUpdateDescriptorSets(dev, 1, &wds, 0, NULL);
+	}
+	VkPipeline p = sh & SH_F ? mkpipe_rp(fetch_frag, sizeof(fetch_frag), pl, rp, ncol, 0, 1)
+				 : mkpipe_rp(tri_frag, sizeof(tri_frag), pl, rp, ncol, 1, !!(sh & SH_O));
+	/* the frame image into its layout once */
+	VkCommandBuffer c0 = begin();
+	VkImageMemoryBarrier b0 = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
+		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = lay, .image = imgs[0],
+		.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+	vkCmdPipelineBarrier(c0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b0);
+	submit_wait(c0);
+	static const int draws[4] = { 0, 1, 4, 16 };
+	double best[4];
+	for (int d = 0; d < 4; d++) {
+		best[d] = 1e9;
+		for (int it = 0; it < 8; it++) {
+			VkCommandBuffer bc = begin();
+			VkClearValue cv[2] = { { .color.float32 = { 0, 0, 1, 1 } }, { .color.float32 = { 0, 0, 0, 0 } } };
+			VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
+				.renderArea = { { 0, 0 }, { W, H } }, .clearValueCount = ncol, .pClearValues = cv };
+			vkCmdBeginRenderPass(bc, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+			vkCmdBindPipeline(bc, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+			if (dset)
+				vkCmdBindDescriptorSets(bc, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, NULL);
+			VkViewport bv = { 0, 0, W, H, 0, 1 };
+			VkRect2D bs = { { 0, 0 }, { W, H } };
+			vkCmdSetViewport(bc, 0, 1, &bv);
+			vkCmdSetScissor(bc, 0, 1, &bs);
+			for (int k = 0; k < draws[d]; k++)
+				vkCmdDraw(bc, 3, 1, 0, 0);
+			vkCmdEndRenderPass(bc);
+			double t = submit_wait(bc);
+			if (t < best[d])
+				best[d] = t;
+		}
+	}
+	printf("SHAPE %-34s best ms for 0/1/4/16 full-screen draws: %6.2f %6.2f %6.2f %6.2f\n", name, best[0], best[1], best[2], best[3]);
+}
+
+static void test_shapes(uint32_t W, uint32_t H)
+{
+	test_shape(W, H, "plain (load+store, optimal)", 0);
+	test_shape(W, H, "+ second cleared attachment", SH_T);
+	test_shape(W, H, "+ input attachment, raster order", SH_I | SH_O);
+	test_shape(W, H, "frame linear", SH_L);
+	test_shape(W, H, "backboardd: linear+second+order", SH_L | SH_T | SH_I | SH_O);
+	test_shape(W, H, "backboardd, pipelines not ordered", SH_L | SH_T | SH_I);
+	test_shape(W, H, "backboardd, shader fetch blending", SH_L | SH_T | SH_I | SH_O | SH_F);
+	test_shape(W, H, "one attachment, fetch blending", SH_I | SH_O | SH_F);
+}
+
 int main(int argc, char **argv)
 {
 	const char *lib = argc > 1 ? argv[1] : "/var/local/lib/libvulkan_freedreno.dylib";
@@ -532,9 +721,28 @@ int main(int argc, char **argv)
 	float prio = 1;
 	VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1,
 		.pQueuePriorities = &prio };
-	VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE };
+	/* rasterization-order attachment access (EXT, or the ARM original), for the shape bench */
+	IFN(vkEnumerateDeviceExtensionProperties);
+	const char *rorder = NULL;
+	uint32_t nx = 0;
+	vkEnumerateDeviceExtensionProperties(pd, NULL, &nx, NULL);
+	VkExtensionProperties *xp = calloc(nx ? nx : 1, sizeof(*xp));
+	vkEnumerateDeviceExtensionProperties(pd, NULL, &nx, xp);
+	for (uint32_t i = 0; i < nx; i++) {
+		if (!strcmp(xp[i].extensionName, "VK_EXT_rasterization_order_attachment_access"))
+			rorder = "VK_EXT_rasterization_order_attachment_access";
+		else if (!rorder && !strcmp(xp[i].extensionName, "VK_ARM_rasterization_order_attachment_access"))
+			rorder = "VK_ARM_rasterization_order_attachment_access";
+	}
+	VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT fro = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT,
+		.rasterizationOrderColorAttachmentAccess = VK_TRUE };
+	VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+		.pNext = rorder ? &fro : NULL, .dynamicRendering = VK_TRUE };
 	VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f13, .queueCreateInfoCount = 1,
-		.pQueueCreateInfos = &qci };
+		.pQueueCreateInfos = &qci, .enabledExtensionCount = rorder ? 1 : 0, .ppEnabledExtensionNames = &rorder };
+	have_rorder = rorder != NULL;
+	printf("%s rasterization-order attachment access: %s\n", rorder ? "PASS" : "NOTE", rorder ? rorder : "not offered");
 	t0 = now_ms();
 	CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
 	printf("PASS device created in %.0f ms\n", now_ms() - t0);
@@ -542,12 +750,17 @@ int main(int argc, char **argv)
 	vkGetDeviceQueue(dev, 0, 0, &queue);
 	VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = 0 };
 	CHECK(vkCreateCommandPool(dev, &cpi, NULL, &pool));
+	if (argc > 2 && !strcmp(argv[2], "shapes")) {
+		test_shapes(1125, 2436);
+		return 0;
+	}
 	int fails = test_empty();
 	fails += test_fill();
 	fails += test_compute();
 	fails += test_draw(256, 256, 0);
 	fails += test_draw(1125, 2436, 1);
 	test_fullscreen(1125, 2436);
+	test_shapes(1125, 2436);
 	printf("%s: %d failed\n", fails ? "FAIL" : "ALL PASS", fails);
 	return fails != 0;
 }

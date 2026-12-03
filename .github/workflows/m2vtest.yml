@@ -1,0 +1,142 @@
+# Rebuild only SweetMetal2 + m2vtest + vktest from the turnip-ios and bridge-ios artifacts of an earlier
+# "metal" run, so a change to the test programs does not need the long Turnip/bridge builds (and the
+# macOS arm64 queue for them). Output: artifact "metal-userland", same as the "metal" workflow.
+#   Actions -> m2vtest (bundle only) -> Run workflow: run_id = id of an earlier successful "metal" run
+#   (the number in its URL). runner defaults to macos-15-intel (x64 hosts cross-build arm64 iOS fine);
+#   use macos-15 if you prefer arm64.
+name: m2vtest (bundle only)
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "run id of an earlier successful 'metal' run (its turnip-ios and bridge-ios artifacts are reused)"
+        required: true
+      runner:
+        description: "runner label"
+        default: macos-15-intel
+      flame_sha:
+        description: "ios-flame commit (leave empty for the pinned one)"
+        required: false
+permissions:
+  contents: read
+  actions: read
+env:
+  FLAME_REPO: https://github.com/NWylynko/ios-flame
+  FLAME_SHA: ${{ inputs.flame_sha || '745c4341af86089efb0df851fa8a27fb8face624' }}
+jobs:
+  bundle:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 60
+    steps:
+      - name: Fetch ios-flame sources
+        run: |
+          git init -q flame
+          git -C flame fetch -q --depth 1 "$FLAME_REPO" "$FLAME_SHA"
+          git -C flame checkout -q FETCH_HEAD
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: turnip-ios
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: turnip-out
+      - uses: actions/download-artifact@v4
+        with:
+          name: bridge-ios
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: bridge-out
+
+      - name: Place the build outputs where ios-flame's scripts expect them
+        run: |
+          cd flame
+          T=work/turnip
+          mkdir -p $T/build-ios/src/freedreno/vulkan work/m2v-bridge/ios $T/mesa
+          cp ../turnip-out/libvulkan_freedreno.dylib $T/build-ios/src/freedreno/vulkan/
+          cp -R ../turnip-out/mesa-include $T/mesa/include
+          cp ../bridge-out/libnative_metal_bridge.a work/m2v-bridge/ios/
+          brew install glslang
+
+      - name: m2vtest memory watcher (diagnostic)
+        run: |
+          cd flame
+          python3 - <<'PY'
+          p = 'phone/metal2/m2vtest.c'
+          s = open(p).read()
+          s = s.replace('#include <unistd.h>\n', """#include <unistd.h>
+          #include <pthread.h>
+          #include <errno.h>
+          #include <mach/mach.h>
+          extern int memorystatus_control(uint32_t, int32_t, uint32_t, void *, size_t);
+          struct mlp { int32_t a; uint32_t aa; int32_t i; uint32_t ia; };
+          static void *memwatch(void *x)
+          {
+          	uint64_t last = 0;
+          	(void)x;
+          	for (;;) {
+          		task_vm_info_data_t v;
+          		mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
+          		if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &c) == KERN_SUCCESS) {
+          			uint64_t f = v.phys_footprint >> 20;
+          			if (last == 0 || f >= last + 16 || f + 16 <= last) {
+          				struct mlp m = { 0 };
+          				int r = memorystatus_control(8, getpid(), 0, &m, sizeof m);
+          				printf("MEM footprint %llu MB virtual %llu MB limit active %d attr %u inactive %d attr %u ret %d\\n",
+          				       (unsigned long long)f, (unsigned long long)(v.virtual_size >> 20), m.a, m.aa, m.i, m.ia, r);
+          				fflush(stdout);
+          				last = f ? f : 1;
+          			}
+          		}
+          		usleep(20000);
+          	}
+          	return NULL;
+          }
+          """, 1)
+          s = s.replace('\tstruct NmbSelftest out = { 0 };\n', '\tstruct NmbSelftest out = { 0 };\n\t{ pthread_t th; pthread_create(&th, NULL, memwatch, NULL); }\n', 1)
+          s = s.replace('\tmkdir(cache, 0777);\n', """\tmkdir(cache, 0777);
+          \t{
+          \t\t/* launchd gives this daemon a fatal 6 MB limit and ignores JetsamMemoryLimit: raise it ourselves (we are root) */
+          \t\tstruct mlp lim = { 3072, 0, 3072, 0 };
+          \t\tint sr = memorystatus_control(7, getpid(), 0, &lim, sizeof lim);
+          \t\tprintf("set memlimit 3072 MB (non-fatal): ret %d errno %d\\n", sr, sr ? errno : 0);
+          \t\tfflush(stdout);
+          \t}
+          """, 1)
+          assert 'set memlimit' in s
+          assert 'memwatch(NULL)' not in s and 'pthread_create' in s and 'static void *memwatch' in s
+          open(p, 'w').write(s)
+          PY
+
+      - name: SweetMetal2 bundle
+        run: |
+          cd flame
+          phone/metal2/build.sh
+
+      - uses: actions/checkout@v4
+        with:
+          path: src
+          sparse-checkout: tools
+
+      - name: Turnip smoke test binary (vktest, with the full-screen and pass-shape benches)
+        run: |
+          cp src/tools/vktest-bench.c flame/phone/turnip/vktest.c
+          cp src/tools/quad.vert src/tools/quad.frag src/tools/fetch.frag flame/phone/turnip/shaders/
+          cd flame
+          perl -pi -e 's/tri\.frag:tri_frag; do/tri.frag:tri_frag quad.vert:quad_vert quad.frag:quad_frag fetch.frag:fetch_frag; do/' phone/turnip/build.sh
+          grep -n fetch_frag phone/turnip/build.sh
+          phone/turnip/build.sh
+
+      - name: Package
+        run: |
+          mkdir -p pkg
+          cd flame
+          cp -R phone/metal2/out/SweetMetal2.bundle phone/metal2/out/m2vtest ../pkg/
+          cp phone/turnip/out/vktest phone/turnip/out/libvulkan_freedreno.dylib ../pkg/
+          cd ../pkg
+          tar -czf ../metal-userland.tar.gz .
+          ls -laR .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-userland
+          path: metal-userland.tar.gz

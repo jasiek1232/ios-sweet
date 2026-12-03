@@ -457,6 +457,38 @@
   new step: only pipelines whose fragment function fetches keep the raster-order flag (SWEET_M2V_ORDER_ALL=1 = upstream).
   Vulkan allows an unflagged pipeline in a flagged subpass (the VU is one-way). Risk: a fetching draw after unflagged
   draws relies on Turnip's flush-on-overlap covering them - watch for wrong blending/flicker.
+- **Pattern across logs (observed):** cost follows the draw count, not the pixels or the passes: rp1 dr6 kpx2676
+  ~1.4 ms, rp1 dr85-94 kpx2676 ~15 ms (log185) - ~0.15 ms a draw in one full-screen pass. Guess: GMEM replays every
+  draw once per bin (1125x2436 at 4 B/px in A619 GMEM is ~25+ bins) and the raster-order subpass keeps every pass in
+  GMEM. Next: TU_DEBUG=sysmem, and u_trace (MESA_GPU_TRACES=print, MESA_GPU_TRACEFILE=/dev/console).
+- **Raster-order-only-for-fetchers bundle (ios-log193, observed):** Jan: "not much faster". 41.2 / 46.9 / 43.6 per s;
+  backboardd 1256 jobs, 11410 ms GPU (9.1 ms/job); commit-to-complete mean 19.5 ms (log188: 27); jobs ahead 4+: 53
+  (log188: 390). Steady frames rp6 dr96-102 kpx5416 ctc 16-18 ms (log185 rp6 dr108 kpx5416: ~20 ms); rp1 dr6 1.4 ms.
+  vkpipe 139 compiles 9068 ms, cache miss 95 (probably the first boot of the new build). At most ~15% - the
+  per-draw-serialization guess was not the main cost. Next: Turnip's own per-pass GPU timestamps (u_trace,
+  MESA_GPU_TRACES=print via mtl2-env) to see binning / GMEM load / draws / GMEM store per pass.
+  Jan also saw small artifacts with it; daily setting SWEET_M2V_ORDER_ALL=1 (upstream ordering).
+- **TU_DEBUG=sysmem (ios-log194, observed):** 48.1 / 53.2 per s; rp6 dr102 kpx5416 frames ctc 18-28 ms - no better.
+- **vktest full-screen bench at 1125x2436 (boot logs 18x/19x, observed, raw Turnip, no metal2vulkan):** clear+store
+  0.66 ms (16.8 GB/s); opaque colour 1 draw 0.95 ms; blended colour 1 draw 1.2 ms, 4 draws 3.1 ms (~0.65 ms per extra
+  full-screen blended layer).
+- **u_trace (ios-log195, MESA_GPU_TRACES=print, MESA_GPU_TRACEFILE=/dev/console via mtl2-env, observed; utrace195.txt
+  on the VM, 148k lines):** backboardd's full-screen passes: attachment_count=2, both B8G8R8A8, ubwc=ny (the frame
+  linear, the second UBWC), clearCPP=4 loadCPP=4 storeCPP=4 (one loaded+stored, one cleared and not stored),
+  numberOfBins=44 of 288x224, tiledRender=true (some "Autotune selected sysmem"). 262 such passes, avg 34 ms each
+  under tracing (tracing itself slows: frame spacing p50 60 ms). Per bin: load ~25 us, store ~25 us, and drawing time
+  that does not follow drawCount (fit: ~1.2 ms per bin, ~0 per draw; 0-4 draw passes ~0.9 ms per bin). A pass with
+  drawCount=0 still took ~190 us per bin (load 30, clear->store gap 70, store 27, tail 55). Each bin shows
+  start/end_sysmem_clear (the second attachment's clear) even in GMEM. 69 half-size passes (565x1220, 12 bins).
+  Guesses: the second attachment halves the pixels per bin (8 B/px in GMEM -> 44 bins instead of ~22); the
+  fetch/raster-order pass shape has a fixed per-bin cost the plain bench does not have. Not separable from tracing.
+- **Turnip 0100 patch from ios-flame (in metal.yml since before this):** autotune forces GMEM for passes needing
+  SINGLE_PRIM in sysmem (fetch passes) unless drawcall_count < TU_FETCH_GMEM_MIN_DRAWS (default 0 = always GMEM).
+- **Next (written, not run): vktest SHAPE bench** (`vktest LIB shapes`; tools/vktest-bench.c test_shapes,
+  tools/fetch.frag): backboardd's pass shape built up one property at a time - second cleared attachment, input
+  attachment + raster order, linear frame, unordered pipelines, shader fetch blending - each with 0/1/4/16
+  full-screen blended draws, untraced. m2vtest.yml now builds this vktest too (from a metal run's artifacts). Also to
+  try: TU_FETCH_GMEM_MIN_DRAWS in mtl2-env (small fetch passes in sysmem).
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
