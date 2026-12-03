@@ -236,13 +236,14 @@ jobs:
           PY
           grep -n -A3 '"minimumLinearTextureAlignmentForPixelFormat:"\|"deviceLinearReadOnlyTextureAlignmentBytes"' phone/metal2/bridge/NativeMetalObjects.rs
 
-      - name: Extended-range load pass off unless SWEET_M2V_XR_EXACT=1
+      - name: Extended-range load pass switch (SWEET_M2V_XR_EXACT=0 skips it)
         run: |
           # backboardd composites into BGR10_XR (held as R32_UINT). Before every render pass that loads such an
           # attachment the runtime copied it out to a scratch buffer, rewrote its unused bits in a dispatch and copied it
           # back, and ran capture replay (the pass's draws again, vertex-only, binned into a tile mask) to match Metal's
           # tile rule bit for bit: ~60 MB of copies per full-screen pass. ios-log185 telemetry: frames of 1-11 passes,
           # GPU 5-20 ms each at 840 MHz. Skipping it leaves only the unused bits of texels no draw writes as they were.
+          # A/B (ios-log188/189): skipping it saved only cheap jobs and raised latency, so it runs by default again.
           cd flame/work/metal2vulkan
           python3 - <<'PY'
           p = 'crates/metal2vulkan-runtime/src/render/unused_bits_load.rs'
@@ -250,13 +251,13 @@ jobs:
           a = "const MAX_SCRATCH: u64 = 32 << 20;\n"
           assert s.count(a) == 1, 'MAX_SCRATCH not found'
           s = s.replace(a, a + '''
-          /// ios-sweet: whether the load pass and capture replay run (SWEET_M2V_XR_EXACT=1 in the process's environment).
+          /// ios-sweet: whether the load pass and capture replay run (unless SWEET_M2V_XR_EXACT=0 in the environment).
           /// Each costs a copy out, a dispatch and a copy back of every loaded extended-range attachment, per pass (the
           /// whole screen for backboardd's BGR10_XR frames), plus the capture draws: most of a frame on miami's Adreno 619.
-          /// Off by default: texels no draw writes keep their bytes instead of getting canonical unused bits.
+          /// Skipped, texels no draw writes keep their bytes instead of getting canonical unused bits (ios-log189: no gain).
           fn sweet_exact() -> bool {
               static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-              *EXACT.get_or_init(|| std::env::var_os("SWEET_M2V_XR_EXACT").is_some_and(|v| v == "1"))
+              *EXACT.get_or_init(|| std::env::var_os("SWEET_M2V_XR_EXACT").is_none_or(|v| v != "0"))
           }
           ''')
           for name, ret in (('record', 'Ok(())'), ('record_frames', 'Ok(())')):
@@ -268,9 +269,41 @@ jobs:
           assert s.count(a) == 1, 'consumes_capture not found'
           s = s.replace(a, a + "    if !sweet_exact() {\n        return false;\n    }\n")
           open(p, 'w').write(s)
-          print('unused_bits_load.rs: load pass and capture replay off unless SWEET_M2V_XR_EXACT=1')
+          print('unused_bits_load.rs: load pass and capture replay skipped with SWEET_M2V_XR_EXACT=0')
           PY
           grep -n -A2 "fn sweet_exact\|if !sweet_exact" crates/metal2vulkan-runtime/src/render/unused_bits_load.rs
+
+      - name: Raster-order access only for pipelines that fetch (SWEET_M2V_ORDER_ALL=1 flags all)
+        run: |
+          # Turnip does framebuffer fetch through input attachments, so every pass with a color attachment fetches
+          # (render_pass.rs fetch_inputs) and upstream flags every pipeline of such a pass with rasterization-order
+          # attachment access. Turnip turns that flag into SINGLE_PRIM_MODE (FLUSH_PER_OVERLAP): every overlapping
+          # primitive waits for the ones before it. Telemetry (ios-log185..192): rp1 dr85-94 frames ~15 ms,
+          # rp6-19 dr90-213 frames 10-80 ms, ~0.1-0.2 ms a draw; TU_DEBUG=gmem changed nothing (raster-order
+          # subpasses are GMEM already). Only pipelines whose fragment function fetches keep the flag.
+          cd flame/work/metal2vulkan
+          python3 - <<'PY'
+          p = 'crates/metal2vulkan-runtime/src/pipeline/graphics.rs'
+          s = open(p).read()
+          a = """        let blend_flags = match key.pass.fetch_inputs {
+                      true => {"""
+          assert s.count(a) == 1, 'blend_flags not found'
+          s = s.replace(a, """        // ios-sweet: only a pipeline that fetches orders its accesses (SWEET_M2V_ORDER_ALL=1: every pipeline of a
+                  // fetching pass, as upstream). Turnip turns the flag into SINGLE_PRIM_MODE (FLUSH_PER_OVERLAP), which
+                  // serializes every overlapping primitive of the draw; with every pipeline flagged, backboardd's passes of
+                  // ~100 overlapping draws took 10-20 ms. A fetching draw still flushes on overlap with the fragments before
+                  // it, whichever pipeline drew them, and color writes leave the ROP in primitive order.
+                  static ORDER_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                  let order_all =
+                      *ORDER_ALL.get_or_init(|| std::env::var_os("SWEET_M2V_ORDER_ALL").is_some_and(|v| v == "1"));
+                  let blend_flags = match key.pass.fetch_inputs
+                      && (graphics.rasterization_order_attachment_access || order_all)
+                  {
+                      true => {""")
+          open(p, 'w').write(s)
+          print('pipeline/graphics.rs: raster-order access only for fetching pipelines unless SWEET_M2V_ORDER_ALL=1')
+          PY
+          grep -n -B2 -A10 "ios-sweet: only a pipeline that fetches" crates/metal2vulkan-runtime/src/pipeline/graphics.rs
 
       - name: Build the bridge for iOS 16
         run: |

@@ -422,6 +422,41 @@
   Checked offline: the step applies to 720ef1ce and `cargo check -p metal2vulkan-runtime` passes (host, rustc 1.97
   with --ignore-rust-version). Install: only SweetMetal2.bundle changes (scp to /System/Library/Extensions, old copy
   kept as /private/var/local/metal2/SweetMetal2.bundle.before-xr). Runtime sources change -> new m2v-cache build.
+- **XR-skip bundle on the phone (ios-log186/187, observed):** installed right (SweetMetal2 32 bytes bigger than the
+  2026-11-27 one, libvulkan_freedreno identical; build log shows the step). Jan: feels slower. log187 windows with
+  movement: 26.8 / 32.5 / 19.1 / 11.4 / 40.0 / 15.1 / 40.3 / 22.2 / 9.9 presents per s (pauses in between, so not
+  comparable with log185's 50 / 57 / 51 / 47); backboardd 2242 jobs, 13801 ms GPU (6.2 ms/job; log184: 3.3 ms/job).
+  backboardd "device Turnip Adreno (TM) 619 in 30269 ms". No telemetry in 186/187: mtl2-env was empty and
+  mtl2.log / mtl2-telemetry gone (the "turn the report off" commands had been run), not a bug. m2v-cache per
+  process: f6e5... (old runtime), 529a... (new), fa73... (written by both - guess: driver data). Next: A/B with
+  the same bundle and boot, SWEET_M2V_XR_EXACT=1 vs unset, fixed routine, telemetry on.
+- **A/B, same XR-skip bundle, fixed routine (observed):** A = log188, SWEET_M2V_XR_EXACT=1 (old behaviour): active
+  windows 55.8 / 45.5 / 42.3 / 49.2 per s; backboardd 1876 jobs, 15374 ms GPU; G commit-to-complete mean 27 ms;
+  jobs ahead 4+: 390; vkpipe 146 compiles, 9333 ms (exact-mode pipelines were not cached yet). B = log189, =0
+  (skip): 47.5 / 47.0 / 51.0 / 37.5; 1566 jobs, 15338 ms GPU; commit-to-complete mean 51 ms; 4+: 675. Skipping
+  removed only cheap jobs (<2 ms: A 989, B 750); GPU time per frame did not drop and latency rose. My guess that
+  the load pass was most of the frame was wrong.
+- **Source reading (metal2vulkan 720ef1ce):** blending into an extended-range attachment (R32_UINT) is done in the
+  fragment shader, reading the attachment through rasterization-order input attachments (framebuffer fetch;
+  lower/fragment/fetch.rs extended_range_blend). SweetMetal2.mm withholds XR formats from backboardd "so it keeps an
+  8-bit framebuffer", yet backboardd's passes load BGR10XR attachments (log185 notice) - which textures those are is
+  not known. Guess, not checked: Turnip on sysmem orders raster-order access with a wait between draws, so passes of
+  ~100 blended draws cost 10-20 ms; GMEM would avoid that. Next: TU_DEBUG=perf (why sysmem/GMEM), then TU_DEBUG=gmem.
+- **TU_DEBUG runs (observed):** log190 TU_DEBUG=perf: no /var/local/turnip-*.log appeared (guess: sandbox, or nothing
+  logged). log191 TU_DEBUG=gmem: 34.8 / 46.6 / 54.3 / 53.7 per s, backboardd 1818 jobs 18219 ms GPU, commit-to-complete
+  mean 49 ms - no better. Boot: DDR vote "SWEET GPUB: DDR (RPM clk2 0) 2092000 kHz -> ok", GPU 840 MHz (rail 384).
+  log192 with Reduce Transparency + Reduce Motion: 48.4 / 31.7 / 31.2 / 20.8 / 49.2, frames still rp7-19 dr91-213 kpx
+  5444-10986 - not better (Jan: "maybe a bit"). kpx2676 = 1125x2436: Core Animation renders at the iPhone X size.
+- **Source reading (metal2vulkan 720ef1ce + Turnip history), the current lead:** on a device that fetches through
+  input attachments (Turnip) every pass with a color attachment has fetch_inputs (render_pass.rs), and every pipeline
+  of such a pass gets RASTERIZATION_ORDER_ATTACHMENT_ACCESS (pipeline/graphics.rs; framebuffer_fetch.rs: "a pass
+  cannot foresee which of its draws fetch"). Turnip implements the flag with A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE
+  (MR 15106), and its autotuner keeps raster-order subpasses in GMEM (Feb 2022 commit) - which is why TU_DEBUG=gmem
+  changed nothing. So every draw of backboardd serializes on overlap. Guess, matching ~0.1-0.2 ms a draw.
+- **metal.yml (written, checked offline, not built):** XR load pass back on by default (SWEET_M2V_XR_EXACT=0 skips);
+  new step: only pipelines whose fragment function fetches keep the raster-order flag (SWEET_M2V_ORDER_ALL=1 = upstream).
+  Vulkan allows an unflagged pipeline in a flagged subpass (the VU is one-way). Risk: a fetching draw after unflagged
+  draws relies on Turnip's flush-on-overlap covering them - watch for wrong blending/flicker.
 
 ### >>> UPDATE 2026-11-28 (miami / Motorola Edge 30 Neo, Jan's fork jasiek1232/ios-sweet, branch metal) <<<
 - **SSH works** (verified by Jan 14:52): `ssh root@192.168.7.2` over USB Ethernet. Workflow `ssh.yml` builds dropbear 2025.89
